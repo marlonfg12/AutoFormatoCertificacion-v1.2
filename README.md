@@ -67,3 +67,33 @@ Los formatos generados se organizan automáticamente en subcarpetas por Historia
    * Si la ruta está disponible, guardará directamente en esa unidad compartida.
    * Si la unidad de Google Drive no está montada o la ruta no existe, el sistema guardará automáticamente en `./output` local como respaldo seguro sin detener el flujo.
    * **Organización automática por HU:** Si ya existe una carpeta para la HU (por ejemplo `"Estabilizacion 7"` o `"406158 - ..."`), guarda el documento Word dentro de ella. Si no existe, crea automáticamente la subcarpeta para esa HU.
+
+---
+
+## 5. Monitor Independiente de Ejecuciones Diarias (`npm run daily`)
+
+Permite consultar en consola cuántos Test Cases has ejecutado en el día en todo el proyecto (**PL - Portal Clientes** por defecto), reutilizando la misma sesión guardada en `.browser-session` y sin ejecutar el generador de formatos Word.
+
+* **Cuenta cada ejecución individual** realizada en el día hacia la meta diaria (**14 ejecuciones por defecto**), incluyendo si un mismo Test Case se ejecutó 2 o más veces (`(repetida #2)`, etc.).
+
+### Comandos disponibles
+
+```bash
+# Consultar tus ejecuciones de hoy en PL - Portal Clientes (meta: 14)
+npm run daily
+
+# Consultar las ejecuciones de otro tester pasando su nombre completo (o parcial/correo)
+npm run daily "Nombre Completo del Tester"
+
+# Consultar una fecha específica (formato YYYY-MM-DD en hora de Colombia)
+npm run daily 2026-11-12
+
+# Combinar fecha y nombre de otro tester
+npm run daily 2026-11-12 "Nombre Completo del Tester"
+
+# Consultar todas las ejecuciones del equipo en el día
+npm run daily -- --all
+
+# Cambiar la meta diaria o filtrar con flag explícito
+npm run daily -- --meta 14 --usuario "Nombre Completo"
+```

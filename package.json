@@ -5,6 +5,7 @@
   "main": "dist/index.js",
   "scripts": {
     "start": "tsx src/index.ts",
+    "daily": "tsx src/daily-executions.ts",
     "build": "tsc"
   },
   "dependencies": {
