@@ -74,12 +74,12 @@ Los formatos generados se organizan automáticamente en subcarpetas por Historia
 
 Permite consultar en consola cuántos Test Cases has ejecutado en el día en todo el proyecto (**PL - Portal Clientes** por defecto), reutilizando la misma sesión guardada en `.browser-session` y sin ejecutar el generador de formatos Word.
 
-* **Cuenta cada ejecución individual** realizada en el día hacia la meta diaria (**14 ejecuciones por defecto**), incluyendo si un mismo Test Case se ejecutó 2 o más veces (`(repetida #2)`, etc.).
+* **Cuenta cada ejecución individual** realizada en el día hacia la meta diaria (configurable de forma centralizada en `testers.json` con `dailyGoal`), incluyendo si un mismo Test Case se ejecutó 2 o más veces (`(repetida #2)`, etc.).
 
 ### Comandos disponibles
 
 ```bash
-# Consultar tus ejecuciones de hoy en PL - Portal Clientes (meta: 14)
+# Consultar tus ejecuciones de hoy en PL - Portal Clientes (usa la meta de testers.json)
 npm run daily
 
 # Consultar las ejecuciones de otro tester pasando su nombre completo (o parcial/correo)
@@ -91,9 +91,28 @@ npm run daily 2026-11-12
 # Combinar fecha y nombre de otro tester
 npm run daily 2026-11-12 "Nombre Completo del Tester"
 
-# Consultar todas las ejecuciones del equipo en el día
+# Consultar el reporte resumido de todo el equipo configurado en testers.json (sin tabla de escenarios)
 npm run daily -- --all
+
+# Consultar el reporte del equipo en una fecha específica
+npm run daily -- --all 2026-11-12
 
 # Cambiar la meta diaria o filtrar con flag explícito
 npm run daily -- --meta 14 --usuario "Nombre Completo"
 ```
+
+### Configuración de la meta diaria y del equipo (`testers.json`)
+El archivo `testers.json` en la raíz del proyecto es la **única fuente de configuración** para la meta diaria (`dailyGoal`) —tanto para el reporte individual como para el reporte de equipo— y para la lista de integrantes de `npm run daily -- --all`:
+
+```json
+{
+  "dailyGoal": 10,
+  "testers": [
+    "Marlon Brandon Florez Giraldo",
+    "Nombre Completo Tester 2",
+    "Nombre Completo Tester 3"
+  ]
+}
+```
+* Al ejecutar `npm run daily -- --all`, el sistema mostrará únicamente el bloque resumen de cada persona de la lista (cantidad ejecutada, únicos vs. repetidas, desglose por estado y barra de progreso) sin imprimir los escenarios individuales.
+* Si `testers.json` se deja con `"testers": []` vacío, `--all` agrupará automáticamente a todas las personas que hayan registrado ejecuciones en el proyecto ese día.

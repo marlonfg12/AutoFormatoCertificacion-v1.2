@@ -1,4 +1,6 @@
 import { Page } from 'playwright';
+import fs from 'fs';
+import path from 'path';
 import { BrowserManager } from './browser';
 import { loadEnv } from './storage';
 
@@ -9,18 +11,21 @@ import { loadEnv } from './storage';
  * - Consulta a nivel de PROYECTO completo todas las corridas (Test Runs) y sus
  *   resultados (Test Results) del día en hora local de Colombia (America/Bogota, UTC-5).
  * - Cuenta CADA ejecución realizada por el usuario en el día hacia la meta diaria
- *   (por defecto 14 TC diarios), incluyendo si un mismo Test Case se ejecutó 2 o más veces.
+ *   (configurable desde testers.json), incluyendo si un mismo Test Case se ejecutó 2 o más veces.
+ * - Modo equipo (--all): lee testers.json en la raíz del proyecto y muestra el resumen
+ *   ejecutivo por cada integrante sin listar los escenarios individuales.
  */
 
 const DEFAULT_PROJECT_URL = 'https://dev.azure.com/interrapidisimo/PL%20-%20Portal%20Clientes';
-const DEFAULT_DAILY_GOAL = 14;
+const DEFAULT_DAILY_GOAL = 10;
 const API_VERSION = '7.1';
 const BOGOTA_TIMEZONE = 'America/Bogota';
 const MAX_CONCURRENT_RUN_FETCHES = 6;
+const TESTERS_CONFIG_FILE = 'testers.json';
 
 interface ProjectUrlInfo {
-  orgUrl: string;       // https://dev.azure.com/{org}
-  projectBaseUrl: string; // https://dev.azure.com/{org}/{projectEncoded}
+  orgUrl: string;          // https://dev.azure.com/{org}
+  projectBaseUrl: string;  // https://dev.azure.com/{org}/{projectEncoded}
   orgName: string;
   projectName: string;
 }
@@ -35,6 +40,7 @@ interface CliOptions {
   projectUrl: string;
   dateStr: string;      // YYYY-MM-DD en hora de Colombia
   dailyGoal: number;
+  dailyGoalSource: string;
   allUsers: boolean;
   userFilter?: string;
 }
@@ -61,6 +67,43 @@ interface RawResponse {
   contentType: string;
   body: Buffer;
   continuationToken?: string;
+}
+
+interface TeamConfig {
+  dailyGoal?: number;
+  testers: string[];
+}
+
+function loadTeamConfig(): TeamConfig {
+  const configPath = path.resolve(process.cwd(), TESTERS_CONFIG_FILE);
+  if (!fs.existsSync(configPath)) {
+    return { testers: [] };
+  }
+
+  try {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+
+    if (Array.isArray(parsed)) {
+      const testers = parsed
+        .map((item) => (typeof item === 'string' ? item.trim() : String(item?.name || item?.email || '').trim()))
+        .filter(Boolean);
+      return { testers };
+    }
+
+    if (parsed && typeof parsed === 'object') {
+      const list = Array.isArray(parsed.testers) ? parsed.testers : [];
+      const testers = list
+        .map((item: any) => (typeof item === 'string' ? item.trim() : String(item?.name || item?.email || '').trim()))
+        .filter(Boolean);
+      const dailyGoal = Number(parsed.dailyGoal) > 0 ? Number(parsed.dailyGoal) : undefined;
+      return { dailyGoal, testers };
+    }
+  } catch (err: any) {
+    console.warn(`\x1b[33m[Aviso]\x1b[0m No se pudo leer ${TESTERS_CONFIG_FILE}: ${err.message}`);
+  }
+
+  return { testers: [] };
 }
 
 function getTodayBogotaDateStr(): string {
@@ -124,27 +167,43 @@ function parseProjectUrl(rawUrl: string): ProjectUrlInfo {
   };
 }
 
-function parseCliArgs(): CliOptions {
+function resolveDailyGoal(teamConfig: TeamConfig, cliGoal?: number): { value: number; source: string } {
+  if (cliGoal && cliGoal > 0) {
+    return { value: cliGoal, source: 'parámetro --meta' };
+  }
+  if (teamConfig.dailyGoal && teamConfig.dailyGoal > 0) {
+    return { value: teamConfig.dailyGoal, source: TESTERS_CONFIG_FILE };
+  }
+  return { value: DEFAULT_DAILY_GOAL, source: 'valor por defecto' };
+}
+
+function parseCliArgs(teamConfig: TeamConfig): CliOptions {
   loadEnv();
 
   const args = process.argv.slice(2);
   let projectUrl = (process.env.ADO_PROJECT_URL || DEFAULT_PROJECT_URL).trim();
   let dateStr = getTodayBogotaDateStr();
-  let dailyGoal = Number(process.env.DAILY_GOAL) > 0 ? Number(process.env.DAILY_GOAL) : DEFAULT_DAILY_GOAL;
-  let allUsers = false;
-  let userFilter: string | undefined = process.env.ADO_USER_FILTER?.trim() || undefined;
+  let cliGoal: number | undefined;
 
+  // Soporta también cuando el usuario ejecuta `npm run daily --all` sin el `--` previo
+  let allUsers =
+    process.env.npm_config_all === 'true' ||
+    process.env.npm_config_todos === 'true' ||
+    process.env.npm_config_equipo === 'true';
+
+  let userFilter: string | undefined = process.env.ADO_USER_FILTER?.trim() || undefined;
   const positionalNameParts: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '--all' || arg === '--todos') {
+    const lower = arg.toLowerCase().trim();
+    if (lower === '--all' || lower === '--todos' || lower === '--equipo' || lower === 'all' || lower === 'todos' || lower === 'equipo') {
       allUsers = true;
     } else if ((arg === '--fecha' || arg === '--date' || arg === '-d') && args[i + 1]) {
       dateStr = args[++i].trim();
     } else if ((arg === '--meta' || arg === '--goal' || arg === '-g') && args[i + 1]) {
       const val = Number(args[++i]);
-      if (val > 0) dailyGoal = val;
+      if (val > 0) cliGoal = val;
     } else if ((arg === '--usuario' || arg === '--user' || arg === '-u') && args[i + 1]) {
       userFilter = args[++i].trim();
     } else if ((arg === '--proyecto' || arg === '--project' || arg === '-p') && args[i + 1]) {
@@ -161,7 +220,7 @@ function parseCliArgs(): CliOptions {
     }
   }
 
-  if (positionalNameParts.length > 0 && !userFilter) {
+  if (positionalNameParts.length > 0 && !userFilter && !allUsers) {
     userFilter = positionalNameParts.join(' ').trim();
   }
 
@@ -169,7 +228,16 @@ function parseCliArgs(): CliOptions {
     throw new Error(`Formato de fecha inválido (${dateStr}). Usa YYYY-MM-DD (ejemplo: 2026-11-12).`);
   }
 
-  return { projectUrl, dateStr, dailyGoal, allUsers, userFilter };
+  const resolvedGoal = resolveDailyGoal(teamConfig, cliGoal);
+
+  return {
+    projectUrl,
+    dateStr,
+    dailyGoal: resolvedGoal.value,
+    dailyGoalSource: resolvedGoal.source,
+    allUsers,
+    userFilter,
+  };
 }
 
 class DailyExecutionClient {
@@ -230,7 +298,7 @@ class DailyExecutionClient {
 
     const runsById = new Map<number, any>();
 
-    // 1. Consulta filtrada por ventana de fechas (QueryTestRuns)
+    // 1. Consulta filtrada por ventana de fechas (QueryTestRuns, máx $top=100 por página)
     try {
       let continuationToken: string | undefined;
       do {
@@ -262,7 +330,7 @@ class DailyExecutionClient {
       // Si falla el filtro por fecha, se complementa con el listado general abajo
     }
 
-    // 2. Respaldo/complemento: si no devolvió corridas, consultamos las últimas corridas del proyecto
+    // 2. Respaldo/complemento: si no devolvió corridas, consultamos las corridas del proyecto
     if (runsById.size === 0) {
       try {
         const params = new URLSearchParams({
@@ -279,8 +347,10 @@ class DailyExecutionClient {
             const rawDate = r.lastUpdatedDate || r.completedDate || r.startedDate || r.createdDate;
             if (!rawDate) continue;
             const d = new Date(rawDate);
-            if (d.getTime() >= dayStartBogota.getTime() - 12 * 3600 * 1000 &&
-                d.getTime() <= dayEndBogota.getTime() + 12 * 3600 * 1000) {
+            if (
+              d.getTime() >= dayStartBogota.getTime() - 12 * 3600 * 1000 &&
+              d.getTime() <= dayEndBogota.getTime() + 12 * 3600 * 1000
+            ) {
               runsById.set(Number(r.id), r);
             }
           }
@@ -482,6 +552,40 @@ function buildProgressBar(current: number, goal: number, width = 24): string {
   return `${color}${'█'.repeat(filled)}\x1b[90m${'░'.repeat(empty)}\x1b[0m`;
 }
 
+function printUserSummaryBlock(executions: ExecutionRecord[], dailyGoal: number): void {
+  const totalExecutions = executions.length;
+  const uniqueTestCases = new Set(executions.map((e) => e.testCaseId)).size;
+  const repeatedExecutions = Math.max(0, totalExecutions - uniqueTestCases);
+
+  const byOutcome = new Map<string, number>();
+  for (const e of executions) {
+    byOutcome.set(e.outcome, (byOutcome.get(e.outcome) || 0) + 1);
+  }
+
+  const breakdown =
+    byOutcome.size > 0
+      ? Array.from(byOutcome.entries())
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(' | ')
+      : 'Sin ejecuciones';
+
+  const bar = buildProgressBar(totalExecutions, dailyGoal);
+  const pct = Math.round((totalExecutions / dailyGoal) * 100);
+
+  console.log(
+    `  • Total ejecuciones hoy (cuentan repetidas) : \x1b[1m${totalExecutions} / ${dailyGoal}\x1b[0m`
+  );
+  console.log(
+    `  • Casos únicos vs. re-ejecuciones           : ${uniqueTestCases} únicos + ${repeatedExecutions} repetidas`
+  );
+  console.log(
+    `  • Desglose por resultado                    : ${breakdown}`
+  );
+  console.log(
+    `  • Progreso                                  : [${bar}] ${pct}%`
+  );
+}
+
 async function runWithConcurrency<T, R>(
   items: T[],
   limit: number,
@@ -508,7 +612,8 @@ async function main() {
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m\n');
 
   try {
-    const opts = parseCliArgs();
+    const teamConfig = loadTeamConfig();
+    const opts = parseCliArgs(teamConfig);
     const projectInfo = parseProjectUrl(opts.projectUrl);
 
     const page = await BrowserManager.getPage();
@@ -518,7 +623,9 @@ async function main() {
 
     const currentUser = await client.getCurrentUser();
     const userLabel = opts.allUsers
-      ? 'TODOS LOS USUARIOS DEL PROYECTO'
+      ? teamConfig.testers.length > 0
+        ? `EQUIPO CONFIGURADO EN ${TESTERS_CONFIG_FILE} (${teamConfig.testers.length} integrantes)`
+        : 'TODOS LOS USUARIOS DEL PROYECTO'
       : opts.userFilter
       ? `Filtro: "${opts.userFilter}"`
       : currentUser
@@ -527,10 +634,10 @@ async function main() {
 
     console.log(`\x1b[36m[Proyecto]\x1b[0m ${projectInfo.projectName} (${projectInfo.orgName})`);
     console.log(`\x1b[36m[Fecha CO]\x1b[0m ${opts.dateStr} (Zona horaria: ${BOGOTA_TIMEZONE})`);
-    console.log(`\x1b[36m[Usuario ]\x1b[0m ${userLabel}`);
-    console.log(`\x1b[36m[Meta Día]\x1b[0m ${opts.dailyGoal} ejecuciones de Test Cases\n`);
+    console.log(`\x1b[36m[Consulta]\x1b[0m ${userLabel}`);
+    console.log(`\x1b[36m[Meta Día]\x1b[0m ${opts.dailyGoal} ejecuciones de Test Cases \x1b[90m(fuente: ${opts.dailyGoalSource})\x1b[0m\n`);
 
-    console.log('\x1b[34m[Consulta]\x1b[0m Consultando Test Runs del día en el proyecto...');
+    console.log('\x1b[34m[API]\x1b[0m Consultando Test Runs del día en el proyecto...');
     const runs = await client.fetchRunsForDay(opts.dateStr);
     console.log(`\x1b[36m[Info]\x1b[0m Corridas (Test Runs) detectadas en la ventana del día: ${runs.length}`);
 
@@ -545,13 +652,70 @@ async function main() {
       (r) => getBogotaDateStr(r.executedAt) === opts.dateStr
     );
 
-    // Filtrar por usuario (a menos que se pida --all)
-    const userExecutions = opts.allUsers
-      ? allResultsForDay
-      : allResultsForDay.filter((r) => matchesUser(r, currentUser, opts.userFilter));
+    // =========================================================================
+    // MODO EQUIPO (--all): Reporte por cada tester de testers.json (sin tabla de escenarios)
+    // =========================================================================
+    if (opts.allUsers) {
+      let targetTesters: string[] = teamConfig.testers;
 
-    // Ordenar cronológicamente por hora de ejecución
-    userExecutions.sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+      // Si testers.json está vacío, tomamos todos los testers que ejecutaron en el día
+      if (targetTesters.length === 0) {
+        const detectedNames = new Set<string>();
+        for (const r of allResultsForDay) {
+          const name = r.executedByName || r.executedByEmail;
+          if (name) detectedNames.add(name);
+        }
+        targetTesters = Array.from(detectedNames);
+      }
+
+      console.log('\n\x1b[1m==========================================================================\x1b[0m');
+      console.log(`\x1b[1m REPORTE DIARIO DEL EQUIPO (${opts.dateStr})\x1b[0m`);
+      console.log('\x1b[1m==========================================================================\x1b[0m');
+
+      if (targetTesters.length === 0) {
+        console.log('\n\x1b[33m  No hay integrantes en testers.json ni ejecuciones registradas en esta fecha.\x1b[0m\n');
+        return;
+      }
+
+      let metGoalCount = 0;
+      let totalTeamExecutions = 0;
+
+      for (const testerQuery of targetTesters) {
+        const testerExecs = allResultsForDay
+          .filter((r) => matchesUser(r, null, testerQuery))
+          .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+
+        totalTeamExecutions += testerExecs.length;
+        const metGoal = testerExecs.length >= opts.dailyGoal;
+        if (metGoal) metGoalCount++;
+
+        const matchedAzureName =
+          testerExecs.length > 0 && testerExecs[0].executedByName
+            ? testerExecs[0].executedByName
+            : testerQuery;
+
+        const statusBadge = metGoal
+          ? '\x1b[42m\x1b[30m META CUMPLIDA \x1b[0m'
+          : `\x1b[43m\x1b[30m FALTAN ${opts.dailyGoal - testerExecs.length} \x1b[0m`;
+
+        console.log(`\n\x1b[1m\x1b[36m▸ ${matchedAzureName}\x1b[0m  ${statusBadge}`);
+        printUserSummaryBlock(testerExecs, opts.dailyGoal);
+      }
+
+      console.log('\n\x1b[1m==========================================================================\x1b[0m');
+      console.log(
+        `  \x1b[1mConsolidado Equipo:\x1b[0m ${metGoalCount} de ${targetTesters.length} integrantes cumplieron la meta (${totalTeamExecutions} ejecuciones totales)`
+      );
+      console.log('\x1b[1m==========================================================================\x1b[0m\n');
+      return;
+    }
+
+    // =========================================================================
+    // MODO INDIVIDUAL: Detalle de escenarios + resumen de meta diaria
+    // =========================================================================
+    const userExecutions = allResultsForDay
+      .filter((r) => matchesUser(r, currentUser, opts.userFilter))
+      .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
 
     if (opts.userFilter && userExecutions.length > 0) {
       const matchedIdentities = Array.from(
@@ -570,17 +734,17 @@ async function main() {
 
     if (userExecutions.length === 0) {
       console.log('\n\x1b[33m  No se encontraron ejecuciones registradas para este usuario en la fecha indicada.\x1b[0m');
-      if (!opts.allUsers && allResultsForDay.length > 0) {
+      if (allResultsForDay.length > 0) {
         const otherUsers = new Map<string, number>();
         for (const r of allResultsForDay) {
           const key = r.executedByName || r.executedByEmail || 'Sin nombre';
           otherUsers.set(key, (otherUsers.get(key) || 0) + 1);
         }
-        console.log(`\x1b[90m  Nota: Se detectaron ${allResultsForDay.length} ejecuciones de otros miembros del equipo hoy:\x1b[0m`);
+        console.log(`\x1b[90m  Nota: Se detectaron ${allResultsForDay.length} ejecuciones de otros miembros del equipo en esta fecha:\x1b[0m`);
         for (const [name, count] of otherUsers.entries()) {
           console.log(`\x1b[90m    - ${name}: ${count} ejecuciones\x1b[0m`);
         }
-        console.log('\x1b[90m  (Puedes ver todas con: npm run daily -- --all)\x1b[0m');
+        console.log('\x1b[90m  (Puedes agregar los nombres a testers.json y ejecutar: npm run daily -- --all)\x1b[0m');
       }
     } else {
       const seenCountByTc = new Map<string, number>();
@@ -603,49 +767,24 @@ async function main() {
 
         const repeatTag =
           currentCount > 1 ? ` \x1b[35m(repetida #${currentCount})\x1b[0m` : '';
-        const ownerTag = opts.allUsers && exec.executedByName ? ` \x1b[90m[${exec.executedByName}]\x1b[0m` : '';
         const titleShort =
           exec.testCaseTitle.length > 52
             ? exec.testCaseTitle.substring(0, 49) + '...'
             : exec.testCaseTitle;
 
         console.log(
-          `${num} | ${timeStr} | ${runStr} | \x1b[36m${tcStr}\x1b[0m | ${outcomeBadge} | ${titleShort}${repeatTag}${ownerTag}`
+          `${num} | ${timeStr} | ${runStr} | \x1b[36m${tcStr}\x1b[0m | ${outcomeBadge} | ${titleShort}${repeatTag}`
         );
       });
     }
 
-    // Estadísticas y conteo hacia la meta de 14 TC diarios
     const totalExecutions = userExecutions.length;
-    const uniqueTestCases = new Set(userExecutions.map((e) => e.testCaseId)).size;
-    const repeatedExecutions = Math.max(0, totalExecutions - uniqueTestCases);
-
-    const byOutcome = new Map<string, number>();
-    for (const e of userExecutions) {
-      byOutcome.set(e.outcome, (byOutcome.get(e.outcome) || 0) + 1);
-    }
-
     const remaining = Math.max(0, opts.dailyGoal - totalExecutions);
-    const bar = buildProgressBar(totalExecutions, opts.dailyGoal);
 
     console.log('\n\x1b[1m==========================================================================\x1b[0m');
     console.log('\x1b[1m RESUMEN DE META DIARIA\x1b[0m');
     console.log('\x1b[1m==========================================================================\x1b[0m');
-    console.log(
-      `  • Total ejecuciones hoy (cuentan repetidas) : \x1b[1m${totalExecutions}\x1b[0m / ${opts.dailyGoal}`
-    );
-    console.log(
-      `  • Casos únicos vs. re-ejecuciones           : ${uniqueTestCases} únicos + ${repeatedExecutions} repetidas`
-    );
-
-    if (byOutcome.size > 0) {
-      const breakdown = Array.from(byOutcome.entries())
-        .map(([k, v]) => `${k}: ${v}`)
-        .join(' | ');
-      console.log(`  • Desglose por resultado                    : ${breakdown}`);
-    }
-
-    console.log(`  • Progreso                                  : [${bar}] ${Math.round((totalExecutions / opts.dailyGoal) * 100)}%`);
+    printUserSummaryBlock(userExecutions, opts.dailyGoal);
 
     if (totalExecutions >= opts.dailyGoal) {
       const extra = totalExecutions - opts.dailyGoal;
