@@ -533,6 +533,31 @@ function matchesUser(
   return false;
 }
 
+function isPendingOutcome(outcome: string): boolean {
+  return outcome.trim().toLowerCase() === 'pending';
+}
+
+/**
+ * Descarta ejecuciones en estado "Pending" cuando el mismo Test Case ID ya cuenta con
+ * al menos una ejecución en otro estado (Paused, Failed, Passed, Blocked, etc.) para el
+ * mismo usuario en ese día. Si el Test Case solo existe en "Pending", se conserva normal.
+ */
+function filterSupersededPending(executions: ExecutionRecord[]): ExecutionRecord[] {
+  const testCasesWithOtherOutcome = new Set<string>();
+  for (const exec of executions) {
+    if (exec.testCaseId && exec.testCaseId !== 'S/N' && !isPendingOutcome(exec.outcome)) {
+      testCasesWithOtherOutcome.add(exec.testCaseId);
+    }
+  }
+
+  return executions.filter((exec) => {
+    if (isPendingOutcome(exec.outcome) && testCasesWithOtherOutcome.has(exec.testCaseId)) {
+      return false;
+    }
+    return true;
+  });
+}
+
 function formatOutcomeBadge(outcome: string): string {
   const o = outcome.toLowerCase();
   if (o === 'passed') return '\x1b[32mPassed        \x1b[0m';
@@ -681,9 +706,11 @@ async function main() {
       let totalTeamExecutions = 0;
 
       for (const testerQuery of targetTesters) {
-        const testerExecs = allResultsForDay
+        const rawTesterExecs = allResultsForDay
           .filter((r) => matchesUser(r, null, testerQuery))
           .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+
+        const testerExecs = filterSupersededPending(rawTesterExecs);
 
         totalTeamExecutions += testerExecs.length;
         const metGoal = testerExecs.length >= opts.dailyGoal;
@@ -713,9 +740,11 @@ async function main() {
     // =========================================================================
     // MODO INDIVIDUAL: Detalle de escenarios + resumen de meta diaria
     // =========================================================================
-    const userExecutions = allResultsForDay
+    const rawUserExecutions = allResultsForDay
       .filter((r) => matchesUser(r, currentUser, opts.userFilter))
       .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+
+    const userExecutions = filterSupersededPending(rawUserExecutions);
 
     if (opts.userFilter && userExecutions.length > 0) {
       const matchedIdentities = Array.from(
