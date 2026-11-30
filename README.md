@@ -116,3 +116,31 @@ El archivo `testers.json` en la raíz del proyecto es la **única fuente de conf
 ```
 * Al ejecutar `npm run daily -- --all`, el sistema mostrará únicamente el bloque resumen de cada persona de la lista (cantidad ejecutada, únicos vs. repetidas, desglose por estado y barra de progreso) sin imprimir los escenarios individuales.
 * Si `testers.json` se deja con `"testers": []` vacío, `--all` agrupará automáticamente a todas las personas que hayan registrado ejecuciones en el proyecto ese día.
+
+---
+
+## 6. Extractor de Bugs y Novedades (`npm run bugs`) + Análisis IA (`/Analisis-bugs`)
+
+Módulo independiente (reutiliza `.browser-session`) que recibe la URL de un Test Plan o de una Suite de HU y genera automáticamente un reporte en **Markdown (`.md`)** y la base completa en **CSV (`.csv`)** en `output/bugs/` (con copia automática en `OUTPUT_PATH` si está configurado).
+
+### Ejecución en consola
+
+```bash
+# Modo interactivo (te pedirá pegar la URL del Test Plan o Suite de HU)
+npm run bugs
+
+# Pasando la URL directamente
+npm run bugs "https://dev.azure.com/interrapidisimo/PL%20-%20Portal%20Clientes/_testPlans/execute?planId=123456&suiteId=789012"
+```
+
+### Estructura del reporte generado
+* **Markdown (`Reporte_Bugs_<ID>_<Nombre>.md`):**
+  1. **Sección 1 — Bugs por Caso:** cada Bug con su ID, título y la tabla de escenarios linkeados / bloqueados / fallidos asociados.
+  2. **Sección 2 — Base Completa de Bugs:** `ID Bug`, `ID HU`, `Título`, `Descripción` (solo texto limpio sin imágenes), `Estado` y `Solucionado` (si el estado es `Listo`, trae el último comentario de Discussion con el nombre de quien lo escribió; de lo contrario queda vacío).
+  3. **Sección 3 — Escenarios Huérfanos:** escenarios en estado `Failed` o `Blocked` sin ningún Bug asociado.
+  4. **Sección 4 — Bugs Funcionales y No Funcionales:** vacía por defecto; se diligencia automáticamente con `/Analisis-bugs`.
+  5. **Sección 5 — Bugs por Módulos:** vacía por defecto; se diligencia automáticamente con `/Analisis-bugs`.
+* **CSV (`Reporte_Bugs_<ID>_<Nombre>.csv`):** base tabular (UTF-8 con BOM para Excel) con `ID`, `ID HU`, `Titulo`, `Description`, `IDs Escenarios Afectados`, `Estado` y `Solucionado`.
+
+### Análisis automático con IA (`/Analisis-bugs`)
+Una vez generados uno o varios `.md` en `output/bugs/`, ejecuta el comando `/Analisis-bugs` en el asistente IA (definido en `.agents/skills/Analisis-bugs/SKILL.md`). El agente leerá la **Sección 2** (título y descripción) y diligenciará automáticamente las tablas de **Sección 4** (Funcionales vs. No Funcionales) y **Sección 5** (Bugs por Módulos).
