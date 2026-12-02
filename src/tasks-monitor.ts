@@ -1,25 +1,34 @@
 import { chromium, BrowserContext, Page } from 'playwright';
 import fs from 'fs';
 import path from 'path';
+import readline from 'readline';
 import { loadEnv } from './storage';
 import { stripHtmlAndImages } from './bugs-extractor';
 
 /**
- * FASE 1 (SOLO LECTURA) — Monitor de Tareas Asignadas (Task y Task Adicionales)
+ * FASE 2 — Monitor y Gestor de Tareas Diarias (Task y Task Adicionales)
  *
- * - Reutiliza la sesión guardada en .browser-session en modo HEADLESS (sin abrir ventana).
- * - Solo si la sesión expiró o requiere login/MFA, abre el navegador visible para iniciar sesión.
- * - Ejecuta la query WIQL equivalente a:
- *     Assigned To = <tester / @Me>
- *     AND Work Item Type IN ('Task Adicionales', 'Task')
- *     (con soporte Query across projects)
- * - Extrae exclusivamente en modo lectura:
- *     State, Activity, Original Estimate, Remaining, Completed y Discussion.
+ * - Reutiliza .browser-session en modo HEADLESS (sin abrir pestaña); solo abre ventana si la sesión expiró.
+ * - Identifica las tareas asignadas para la fecha objetivo (hoy por defecto en hora Colombia)
+ *   y distribuye el tiempo estimado para que la suma diaria sea SIEMPRE exactamente 8h.
+ * - Valida la hora actual (Colombia):
+ *     • Antes de las 16:40 -> Modo APERTURA ("En progreso") con orden estricto:
+ *         1) Activity = Testing
+ *         2) Original Estimate = horas calculadas (suma total 8h)
+ *         3) Remaining = Original Estimate
+ *         4) State = En progreso (solo si está en "Por hacer"; si ya está en "En progreso", valida 1-3)
+ *     • Desde las 16:40 en adelante -> Modo CIERRE ("Listo") con orden estricto:
+ *         1) Activity = Testing
+ *         2) Original Estimate = horas calculadas
+ *         3) Remaining = 0 y Completed = Original Estimate
+ *         4) State = Listo (SIEMPRE al final y SIEMPRE pidiendo confirmación manual en consola)
+ * - Por seguridad, corre en modo SIMULACIÓN (DRY-RUN, sin modificar Azure) salvo que se pase --apply.
  */
 
 const API_VERSION = '7.1';
 const CONFIG_FILE = 'tasks-config.json';
 const SESSION_DIR = path.resolve(process.cwd(), '.browser-session');
+const BOGOTA_TIMEZONE = 'America/Bogota';
 const MAX_WIT_BATCH = 150;
 const MAX_CONCURRENT_COMMENTS = 5;
 
@@ -29,17 +38,23 @@ interface TasksConfig {
   queryAcrossProjects: boolean;
   workItemTypes: string[];
   tester: string;
+  dailyHours: number;
+  closeCutoff: string;      // "16:40"
+  targetActivity: string;   // "Testing"
+  todoState: string;        // "Por hacer"
+  inProgressState: string;  // "En progreso"
+  doneState: string;        // "Listo"
   maxDisplay: number;
 }
 
 interface CliOptions {
   testerQuery?: string;
+  dateStr: string;          // YYYY-MM-DD (Colombia)
+  timeOverride?: string;    // HH:MM para simular horario
+  applyChanges: boolean;    // false = simulación (no modifica Azure)
   showAllStates: boolean;
   limit: number;
-  orgUrl: string;
-  defaultProject: string;
-  queryAcrossProjects: boolean;
-  workItemTypes: string[];
+  config: TasksConfig;
 }
 
 interface AuthenticatedUser {
@@ -65,13 +80,103 @@ export interface TaskRecord {
   originalEstimate: number | null;
   remainingWork: number | null;
   completedWork: number | null;
-  startDate: string;
-  changedDate: string;
+  startDateIso: string;     // YYYY-MM-DD en Colombia o ''
+  startDateDisplay: string; // DD/MM/YYYY o '—'
+  changedDateDisplay: string;
   tags: string;
   parentId: string;
   url: string;
   commentsCount: number;
   lastComment: TaskComment | null;
+}
+
+export interface JsonPatchOp {
+  op: 'add' | 'replace';
+  path: string;
+  value: string | number;
+}
+
+export interface PlannedFieldChange {
+  step: number;
+  fieldLabel: string;
+  from: string;
+  to: string;
+  patchOp: JsonPatchOp;
+}
+
+export interface TaskActionPlan {
+  task: TaskRecord;
+  allocatedHours: number;
+  skippedReason?: string;
+  changes: PlannedFieldChange[];
+}
+
+function promptConfirm(question: string): Promise<boolean> {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => {
+    rl.question(question, (ans) => {
+      rl.close();
+      const norm = ans.trim().toLowerCase();
+      resolve(norm === 's' || norm === 'si' || norm === 'sí' || norm === 'y' || norm === 'yes');
+    });
+  });
+}
+
+function getTodayBogotaIso(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: BOGOTA_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date()); // YYYY-MM-DD
+}
+
+function getCurrentBogotaTimeHHMM(): string {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: BOGOTA_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date());
+  const hh = parts.find((p) => p.type === 'hour')?.value || '00';
+  const mm = parts.find((p) => p.type === 'minute')?.value || '00';
+  return `${hh}:${mm}`;
+}
+
+function parseHHMMToMinutes(hhmm: string): number {
+  const m = hhmm.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) throw new Error(`Formato de hora inválido (${hhmm}). Usa HH:MM (ej. 16:40).`);
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h < 0 || h > 23 || min < 0 || min > 59) {
+    throw new Error(`Hora fuera de rango (${hhmm}).`);
+  }
+  return h * 60 + min;
+}
+
+function toBogotaDateIso(raw: string): string {
+  if (!raw) return '';
+  // Azure DevOps suele guardar StartDate como YYYY-MM-DDT05:00:00Z o YYYY-MM-DDT00:00:00Z
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: BOGOTA_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
+function formatDateDisplay(raw: string): string {
+  if (!raw) return '—';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('es-CO', {
+    timeZone: BOGOTA_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
 }
 
 function loadTasksConfig(): TasksConfig {
@@ -81,6 +186,12 @@ function loadTasksConfig(): TasksConfig {
     queryAcrossProjects: true,
     workItemTypes: ['Task Adicionales', 'Task'],
     tester: '',
+    dailyHours: 8,
+    closeCutoff: '16:40',
+    targetActivity: 'Testing',
+    todoState: 'Por hacer',
+    inProgressState: 'En progreso',
+    doneState: 'Listo',
     maxDisplay: 30,
   };
 
@@ -101,6 +212,12 @@ function loadTasksConfig(): TasksConfig {
           ? parsed.workItemTypes.map((t: any) => String(t).trim()).filter(Boolean)
           : defaults.workItemTypes,
       tester: String(parsed.tester || '').trim(),
+      dailyHours: Number(parsed.dailyHours) > 0 ? Number(parsed.dailyHours) : defaults.dailyHours,
+      closeCutoff: String(parsed.closeCutoff || defaults.closeCutoff).trim(),
+      targetActivity: String(parsed.targetActivity || defaults.targetActivity).trim(),
+      todoState: String(parsed.todoState || defaults.todoState).trim(),
+      inProgressState: String(parsed.inProgressState || defaults.inProgressState).trim(),
+      doneState: String(parsed.doneState || defaults.doneState).trim(),
       maxDisplay: Number(parsed.maxDisplay) > 0 ? Number(parsed.maxDisplay) : defaults.maxDisplay,
     };
   } catch (err: any) {
@@ -114,6 +231,9 @@ function parseCliArgs(config: TasksConfig): CliOptions {
   const args = process.argv.slice(2);
 
   let testerQuery: string | undefined = config.tester || undefined;
+  let dateStr = getTodayBogotaIso();
+  let timeOverride: string | undefined;
+  let applyChanges = false; // Fase 2: por defecto SIEMPRE simulación (dry-run)
   let showAllStates =
     process.env.npm_config_all === 'true' || process.env.npm_config_todos === 'true';
   let limit = config.maxDisplay;
@@ -124,11 +244,21 @@ function parseCliArgs(config: TasksConfig): CliOptions {
     const lower = arg.toLowerCase().trim();
     if (lower === '--all' || lower === '--all-states' || lower === '--todos') {
       showAllStates = true;
+    } else if (lower === '--apply' || lower === '--aplicar') {
+      applyChanges = true;
+    } else if (lower === '--dry-run' || lower === '--simular') {
+      applyChanges = false;
     } else if ((lower === '--usuario' || lower === '--user' || lower === '-u') && args[i + 1]) {
       testerQuery = args[++i].trim();
+    } else if ((lower === '--fecha' || lower === '--date' || lower === '-d') && args[i + 1]) {
+      dateStr = args[++i].trim();
+    } else if ((lower === '--hora' || lower === '--time' || lower === '-t') && args[i + 1]) {
+      timeOverride = args[++i].trim();
     } else if ((lower === '--limit' || lower === '--top' || lower === '-n') && args[i + 1]) {
       const n = Number(args[++i]);
       if (n > 0) limit = n;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) {
+      dateStr = arg;
     } else if (!arg.startsWith('-')) {
       positionalNameParts.push(arg.trim());
     }
@@ -138,14 +268,18 @@ function parseCliArgs(config: TasksConfig): CliOptions {
     testerQuery = positionalNameParts.join(' ').trim();
   }
 
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    throw new Error(`Formato de fecha inválido (${dateStr}). Usa YYYY-MM-DD (ej. 2026-12-02).`);
+  }
+
   return {
     testerQuery,
+    dateStr,
+    timeOverride,
+    applyChanges,
     showAllStates,
     limit,
-    orgUrl: config.orgUrl,
-    defaultProject: config.defaultProject,
-    queryAcrossProjects: config.queryAcrossProjects,
-    workItemTypes: config.workItemTypes,
+    config,
   };
 }
 
@@ -157,29 +291,197 @@ function normalizeStr(s: string): string {
     .trim();
 }
 
-function isClosedState(state: string): boolean {
+function isClosedState(state: string, doneState: string): boolean {
   const n = normalizeStr(state);
-  return n === 'listo' || n === 'done' || n === 'closed' || n === 'cerrado' || n === 'removed' || n === 'eliminado';
+  return (
+    n === normalizeStr(doneState) ||
+    n === 'listo' ||
+    n === 'done' ||
+    n === 'closed' ||
+    n === 'cerrado' ||
+    n === 'removed' ||
+    n === 'eliminado'
+  );
 }
 
 function escapeWiqlString(val: string): string {
   return val.replace(/'/g, "''");
 }
 
-function formatDateShort(raw: string): string {
-  if (!raw) return '—';
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return '—';
-  return new Intl.DateTimeFormat('es-CO', {
-    timeZone: 'America/Bogota',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(d);
-}
-
 function formatHours(val: number | null): string {
   return val === null || val === undefined ? '—' : `${val}h`;
+}
+
+/**
+ * Distribuye exactamente `totalHours` (8h) entre `count` tareas del día.
+ * - Si divide exacto (ej. 2 -> [4,4], 4 -> [2,2,2,2], 1 -> [8], 8 -> [1..1]), todas reciben igual.
+ * - Si no divide exacto (ej. 3 -> [3,3,2], 5 -> [2,2,2,1,1]), reparte enteros cuya suma es EXACTAMENTE 8h.
+ * - Si hay más de 8 tareas, reparte decimales redondeados a 2 cifras ajustando el último para sumar exacto 8h.
+ */
+export function distributeDailyHours(totalHours: number, count: number): number[] {
+  if (count <= 0) return [];
+  if (count <= totalHours) {
+    const base = Math.floor(totalHours / count);
+    const rem = totalHours - base * count;
+    return Array.from({ length: count }, (_, idx) => (idx < rem ? base + 1 : base));
+  }
+  const perTask = Math.floor((totalHours / count) * 100) / 100;
+  const arr = Array.from({ length: count }, () => perTask);
+  const currentSum = arr.reduce((a, b) => a + b, 0);
+  arr[count - 1] = Number((arr[count - 1] + (totalHours - currentSum)).toFixed(2));
+  return arr;
+}
+
+/**
+ * Construye el plan de cambios por tarea respetando el orden estricto:
+ *   - Antes de 16:40 (APERTURA):
+ *       1. Activity = Testing
+ *       2. Original Estimate = horas asignadas (suma diaria = 8h)
+ *       3. Remaining = Original Estimate
+ *       4. State = En progreso (solo si está en "Por hacer"; si ya está en "En progreso", solo valida 1-3)
+ *   - Desde 16:40 (CIERRE):
+ *       1. Activity = Testing
+ *       2. Original Estimate = horas asignadas
+ *       3. Remaining = 0 y Completed = Original Estimate
+ *       4. State = Listo (SIEMPRE al final)
+ */
+export function buildActionPlans(
+  todayTasks: TaskRecord[],
+  mode: 'OPEN' | 'CLOSE',
+  config: TasksConfig
+): TaskActionPlan[] {
+  const allocations = distributeDailyHours(config.dailyHours, todayTasks.length);
+  const plans: TaskActionPlan[] = [];
+
+  for (let i = 0; i < todayTasks.length; i++) {
+    const task = todayTasks[i];
+    const targetHours = allocations[i];
+    const normState = normalizeStr(task.state);
+    const changes: PlannedFieldChange[] = [];
+
+    if (isClosedState(task.state, config.doneState)) {
+      plans.push({
+        task,
+        allocatedHours: targetHours,
+        skippedReason: `Ya se encuentra en estado "${task.state}" (sin cambios)`,
+        changes: [],
+      });
+      continue;
+    }
+
+    // PASO 1: Activity = Testing
+    if (normalizeStr(task.activity) !== normalizeStr(config.targetActivity)) {
+      changes.push({
+        step: 1,
+        fieldLabel: 'Activity',
+        from: task.activity || '—',
+        to: config.targetActivity,
+        patchOp: {
+          op: task.activity && task.activity !== '—' ? 'replace' : 'add',
+          path: '/fields/Microsoft.VSTS.Common.Activity',
+          value: config.targetActivity,
+        },
+      });
+    }
+
+    // PASO 2: Original Estimate = targetHours (para sumar 8h entre todas las tareas del día)
+    if (task.originalEstimate !== targetHours) {
+      changes.push({
+        step: 2,
+        fieldLabel: 'Original Estimate',
+        from: formatHours(task.originalEstimate),
+        to: `${targetHours}h`,
+        patchOp: {
+          op: task.originalEstimate !== null ? 'replace' : 'add',
+          path: '/fields/Microsoft.VSTS.Scheduling.OriginalEstimate',
+          value: targetHours,
+        },
+      });
+    }
+
+    if (mode === 'OPEN') {
+      // PASO 3 (APERTURA): Remaining = targetHours (Original Estimate)
+      if (task.remainingWork !== targetHours) {
+        changes.push({
+          step: 3,
+          fieldLabel: 'Remaining',
+          from: formatHours(task.remainingWork),
+          to: `${targetHours}h`,
+          patchOp: {
+            op: task.remainingWork !== null ? 'replace' : 'add',
+            path: '/fields/Microsoft.VSTS.Scheduling.RemainingWork',
+            value: targetHours,
+          },
+        });
+      }
+
+      // PASO 4 (APERTURA - SIEMPRE AL FINAL): State = En progreso solo si está en Por hacer
+      if (normState === normalizeStr(config.todoState)) {
+        changes.push({
+          step: 4,
+          fieldLabel: 'State',
+          from: task.state,
+          to: config.inProgressState,
+          patchOp: {
+            op: 'replace',
+            path: '/fields/System.State',
+            value: config.inProgressState,
+          },
+        });
+      }
+    } else {
+      // PASO 3 (CIERRE >= 16:40): Remaining = 0 y Completed = targetHours
+      if (task.remainingWork !== 0) {
+        changes.push({
+          step: 3,
+          fieldLabel: 'Remaining',
+          from: formatHours(task.remainingWork),
+          to: '0h',
+          patchOp: {
+            op: task.remainingWork !== null ? 'replace' : 'add',
+            path: '/fields/Microsoft.VSTS.Scheduling.RemainingWork',
+            value: 0,
+          },
+        });
+      }
+      if (task.completedWork !== targetHours) {
+        changes.push({
+          step: 3,
+          fieldLabel: 'Completed',
+          from: formatHours(task.completedWork),
+          to: `${targetHours}h`,
+          patchOp: {
+            op: task.completedWork !== null ? 'replace' : 'add',
+            path: '/fields/Microsoft.VSTS.Scheduling.CompletedWork',
+            value: targetHours,
+          },
+        });
+      }
+
+      // PASO 4 (CIERRE - SIEMPRE AL FINAL): State = Listo
+      if (normState !== normalizeStr(config.doneState)) {
+        changes.push({
+          step: 4,
+          fieldLabel: 'State',
+          from: task.state,
+          to: config.doneState,
+          patchOp: {
+            op: 'replace',
+            path: '/fields/System.State',
+            value: config.doneState,
+          },
+        });
+      }
+    }
+
+    plans.push({
+      task,
+      allocatedHours: targetHours,
+      changes,
+    });
+  }
+
+  return plans;
 }
 
 async function runWithConcurrency<T, R>(
@@ -203,7 +505,6 @@ async function runWithConcurrency<T, R>(
 class HeadlessFirstAdoClient {
   private context: BrowserContext | null = null;
   private page: Page | null = null;
-  private isHeadless = true;
 
   constructor(private orgUrl: string, private defaultProject: string) {}
 
@@ -216,32 +517,55 @@ class HeadlessFirstAdoClient {
   }
 
   /**
-   * Conecta primero en modo HEADLESS (sin abrir ventana) reutilizando .browser-session.
-   * Si la sesión no es válida (401/403/203/HTML), abre el navegador visible para login manual.
+   * Conecta en modo HEADLESS (sin abrir pestaña). Si las cookies necesitan refresco silencioso,
+   * navega de forma invisible antes de decidir si hace falta abrir el navegador para login.
    */
   async connect(): Promise<AuthenticatedUser> {
     if (!fs.existsSync(SESSION_DIR)) {
       fs.mkdirSync(SESSION_DIR, { recursive: true });
     }
 
-    // 1. Intento silencioso (headless, sin pestaña visible)
     console.log('\x1b[36m[Sesión]\x1b[0m Conectando en segundo plano con sesión almacenada (.browser-session)...');
-    this.isHeadless = true;
     this.context = await chromium.launchPersistentContext(SESSION_DIR, {
       headless: true,
     });
 
-    const silentUser = await this.tryGetConnectionUser();
+    // 1A. Intento directo por API con cookies almacenadas
+    let silentUser = await this.tryGetConnectionUser();
+
+    // 1B. Si falló, refresco silencioso dentro de una pestaña invisible (headless)
+    if (!silentUser) {
+      try {
+        const hiddenPage = this.context.pages()[0] || (await this.context.newPage());
+        await hiddenPage.goto(`${this.orgUrl}/${encodeURIComponent(this.defaultProject)}`, {
+          waitUntil: 'domcontentloaded',
+          timeout: 20000,
+        });
+        await hiddenPage.waitForTimeout(1500);
+        const curUrl = hiddenPage.url();
+        if (
+          curUrl.includes('dev.azure.com') &&
+          !curUrl.includes('login.microsoftonline.com') &&
+          !curUrl.includes('signin')
+        ) {
+          silentUser = await this.tryGetConnectionUser();
+        }
+      } catch {
+        // Se intentará login visual abajo
+      }
+    }
+
     if (silentUser) {
-      console.log(`\x1b[32m[Sesión]\x1b[0m Conectado sin abrir navegador como: \x1b[1m${silentUser.displayName}\x1b[0m (${silentUser.uniqueName})`);
+      console.log(
+        `\x1b[32m[Sesión]\x1b[0m Conectado sin abrir navegador como: \x1b[1m${silentUser.displayName}\x1b[0m (${silentUser.uniqueName})`
+      );
       return silentUser;
     }
 
-    // 2. Fallback: abrir navegador visible para que el usuario inicie sesión
+    // 2. Fallback: abrir navegador visible para iniciar sesión
     console.log('\x1b[33m[Sesión]\x1b[0m La sesión almacenada expiró o requiere autenticación. Abriendo navegador...');
     await this.close();
 
-    this.isHeadless = false;
     this.context = await chromium.launchPersistentContext(SESSION_DIR, {
       headless: false,
       viewport: { width: 1440, height: 900 },
@@ -253,8 +577,9 @@ class HeadlessFirstAdoClient {
     const pages = this.context.pages();
     this.page = pages.length > 0 ? pages[0] : await this.context.newPage();
 
-    const loginTarget = `${this.orgUrl}/${encodeURIComponent(this.defaultProject)}`;
-    await this.page.goto(loginTarget, { waitUntil: 'domcontentloaded' });
+    await this.page.goto(`${this.orgUrl}/${encodeURIComponent(this.defaultProject)}`, {
+      waitUntil: 'domcontentloaded',
+    });
     await this.page.waitForTimeout(2000);
 
     if (
@@ -275,18 +600,19 @@ class HeadlessFirstAdoClient {
       throw new Error('No se pudo validar la sesión en Azure DevOps después del inicio de sesión.');
     }
 
-    console.log(`\x1b[32m[Sesión]\x1b[0m Autenticación completada como: \x1b[1m${userAfterLogin.displayName}\x1b[0m (${userAfterLogin.uniqueName})`);
+    console.log(
+      `\x1b[32m[Sesión]\x1b[0m Autenticación completada como: \x1b[1m${userAfterLogin.displayName}\x1b[0m (${userAfterLogin.uniqueName})`
+    );
     return userAfterLogin;
   }
 
   private async tryGetConnectionUser(): Promise<AuthenticatedUser | null> {
     if (!this.context) return null;
     try {
-      const url = `${this.orgUrl}/_apis/connectionData`;
-      const res = await this.context.request.get(url, {
+      const res = await this.context.request.get(`${this.orgUrl}/_apis/connectionData`, {
         headers: this.headers,
         failOnStatusCode: false,
-        timeout: 25000,
+        timeout: 20000,
       });
       const ct = res.headers()['content-type'] || '';
       if (res.status() !== 200 || ct.includes('text/html')) return null;
@@ -308,10 +634,7 @@ class HeadlessFirstAdoClient {
   async postJson<T>(url: string, body: any): Promise<T> {
     if (!this.context) throw new Error('Contexto de navegador no inicializado.');
     const res = await this.context.request.post(url, {
-      headers: {
-        ...this.headers,
-        'Content-Type': 'application/json',
-      },
+      headers: { ...this.headers, 'Content-Type': 'application/json' },
       data: body,
       failOnStatusCode: false,
       timeout: 45000,
@@ -339,12 +662,31 @@ class HeadlessFirstAdoClient {
     return JSON.parse(text) as T;
   }
 
-  async queryTaskIds(opts: CliOptions, currentUser: AuthenticatedUser): Promise<number[]> {
-    const typesList = opts.workItemTypes.map((t) => `'${escapeWiqlString(t)}'`).join(', ');
+  /**
+   * Aplica cambios reales en Azure DevOps mediante JSON Patch (solo cuando se ejecuta con --apply).
+   * Siempre ejecuta las operaciones en orden estricto (State al final).
+   */
+  async patchWorkItem(project: string, workItemId: number, patchOps: JsonPatchOp[]): Promise<void> {
+    if (!this.context) throw new Error('Contexto de navegador no inicializado.');
+    const url = `${this.orgUrl}/${encodeURIComponent(project)}/_apis/wit/workitems/${workItemId}?api-version=${API_VERSION}`;
+    const res = await this.context.request.patch(url, {
+      headers: {
+        ...this.headers,
+        'Content-Type': 'application/json-patch+json',
+      },
+      data: patchOps,
+      failOnStatusCode: false,
+      timeout: 45000,
+    });
+    const ct = res.headers()['content-type'] || '';
+    const text = await res.text();
+    if (res.status() >= 400 || ct.includes('text/html')) {
+      throw new Error(`HTTP ${res.status()} al actualizar Work Item ${workItemId}: ${text.substring(0, 300)}`);
+    }
+  }
 
-    // Determinar filtro Assigned To:
-    // - Si coincide con el usuario autenticado o no se especificó otro -> @Me (idéntico a la query del usuario)
-    // - Si se pasó otro tester -> CONTAINS '<nombre>' para máxima compatibilidad
+  async queryTaskIds(opts: CliOptions, currentUser: AuthenticatedUser): Promise<number[]> {
+    const typesList = opts.config.workItemTypes.map((t) => `'${escapeWiqlString(t)}'`).join(', ');
     const useMe =
       !opts.testerQuery ||
       normalizeStr(opts.testerQuery) === normalizeStr(currentUser.displayName) ||
@@ -362,9 +704,9 @@ class HeadlessFirstAdoClient {
       ORDER BY [Microsoft.VSTS.Scheduling.StartDate] DESC, [System.ChangedDate] DESC
     `;
 
-    const wiqlUrl = opts.queryAcrossProjects
+    const wiqlUrl = opts.config.queryAcrossProjects
       ? `${this.orgUrl}/_apis/wit/wiql?api-version=${API_VERSION}`
-      : `${this.orgUrl}/${encodeURIComponent(opts.defaultProject)}/_apis/wit/wiql?api-version=${API_VERSION}`;
+      : `${this.orgUrl}/${encodeURIComponent(opts.config.defaultProject)}/_apis/wit/wiql?api-version=${API_VERSION}`;
 
     const data = await this.postJson<any>(wiqlUrl, { query: wiql });
     const items: any[] = data?.workItems || [];
@@ -405,7 +747,7 @@ class HeadlessFirstAdoClient {
           count: comments.length,
           last: {
             author: String(last.createdBy?.displayName || last.modifiedBy?.displayName || 'Desconocido').trim(),
-            date: formatDateShort(last.createdDate || last.modifiedDate || ''),
+            date: formatDateDisplay(last.createdDate || last.modifiedDate || ''),
             text: stripHtmlAndImages(String(last.text || '')).replace(/\s+/g, ' ').trim(),
           },
         };
@@ -435,7 +777,6 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
       ? assignedObj
       : String(assignedObj?.displayName || '').trim();
 
-  // Detectar HU Padre (Hierarchy-Reverse)
   let parentId = '';
   for (const rel of wi.relations || []) {
     if (rel.rel === 'System.LinkTypes.Hierarchy-Reverse') {
@@ -450,6 +791,8 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
   const toNumOrNull = (v: any): number | null =>
     v !== undefined && v !== null && v !== '' && !Number.isNaN(Number(v)) ? Number(v) : null;
 
+  const rawStart = String(f['Microsoft.VSTS.Scheduling.StartDate'] || '');
+
   return {
     id,
     workItemType: String(f['System.WorkItemType'] || '').trim(),
@@ -461,8 +804,9 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
     originalEstimate: toNumOrNull(f['Microsoft.VSTS.Scheduling.OriginalEstimate']),
     remainingWork: toNumOrNull(f['Microsoft.VSTS.Scheduling.RemainingWork']),
     completedWork: toNumOrNull(f['Microsoft.VSTS.Scheduling.CompletedWork']),
-    startDate: formatDateShort(String(f['Microsoft.VSTS.Scheduling.StartDate'] || '')),
-    changedDate: formatDateShort(String(f['System.ChangedDate'] || '')),
+    startDateIso: toBogotaDateIso(rawStart),
+    startDateDisplay: formatDateDisplay(rawStart),
+    changedDateDisplay: formatDateDisplay(String(f['System.ChangedDate'] || '')),
     tags: String(f['System.Tags'] || '').trim(),
     parentId: parentId || '—',
     url: `${orgUrl}/${encodeURIComponent(project)}/_workitems/edit/${id}`,
@@ -473,115 +817,150 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
 
 async function main() {
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m');
-  console.log('\x1b[1m\x1b[36m   MONITOR DE TAREAS ASIGNADAS (FASE 1 - SOLO LECTURA) - AZURE DEVOPS     \x1b[0m');
+  console.log('\x1b[1m\x1b[36m   GESTOR DE TAREAS DIARIAS (FASE 2) - AZURE DEVOPS (HEADLESS-FIRST)      \x1b[0m');
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m\n');
 
   const config = loadTasksConfig();
   const opts = parseCliArgs(config);
-  const client = new HeadlessFirstAdoClient(opts.orgUrl, opts.defaultProject);
+  const client = new HeadlessFirstAdoClient(config.orgUrl, config.defaultProject);
 
   try {
     const currentUser = await client.connect();
 
+    const effectiveTime = opts.timeOverride || getCurrentBogotaTimeHHMM();
+    const currentMinutes = parseHHMMToMinutes(effectiveTime);
+    const cutoffMinutes = parseHHMMToMinutes(config.closeCutoff);
+    const mode: 'OPEN' | 'CLOSE' = currentMinutes < cutoffMinutes ? 'OPEN' : 'CLOSE';
+
     const targetLabel = opts.testerQuery || currentUser.displayName;
-    console.log(`\x1b[36m[Usuario ]\x1b[0m ${targetLabel}`);
-    console.log(`\x1b[36m[Tipos   ]\x1b[0m ${opts.workItemTypes.join(', ')}`);
-    console.log(`\x1b[36m[Alcance ]\x1b[0m ${opts.queryAcrossProjects ? 'Todos los proyectos (Query across projects)' : opts.defaultProject}`);
-    console.log(`\x1b[36m[Modo    ]\x1b[0m Solo lectura (sin modificaciones en Azure)\n`);
+    console.log(`\x1b[36m[Usuario  ]\x1b[0m ${targetLabel}`);
+    console.log(`\x1b[36m[Fecha CO ]\x1b[0m ${opts.dateStr} | Hora evaluada: \x1b[1m${effectiveTime}\x1b[0m (Corte cierre: ${config.closeCutoff})`);
+    console.log(
+      `\x1b[36m[Etapa    ]\x1b[0m ${
+        mode === 'OPEN'
+          ? `\x1b[33mAPERTURA (< ${config.closeCutoff}) -> Validar/pasar a "${config.inProgressState}"\x1b[0m`
+          : `\x1b[35mCIERRE (>= ${config.closeCutoff}) -> Preparar cierre a "${config.doneState}" (con confirmación)\x1b[0m`
+      }`
+    );
+    console.log(
+      `\x1b[36m[Ejecución]\x1b[0m ${
+        opts.applyChanges
+          ? '\x1b[41m\x1b[37m MODO REAL (--apply): ESCRIBIRÁ EN AZURE DEVOPS \x1b[0m'
+          : '\x1b[42m\x1b[30m SIMULACIÓN (DRY-RUN): NO MODIFICA NADA EN AZURE \x1b[0m'
+      }\n`
+    );
 
-    console.log('\x1b[34m[Query]\x1b[0m Ejecutando consulta WIQL...');
+    // 1. Consultar todas las tareas de la query
+    console.log('\x1b[34m[Query]\x1b[0m Consultando tareas asignadas...');
     const allIds = await client.queryTaskIds(opts, currentUser);
-    console.log(`\x1b[32m[Total]\x1b[0m Se encontraron \x1b[1m${allIds.length}\x1b[0m tareas asignadas en total.`);
-
-    if (allIds.length === 0) {
-      console.log('\n\x1b[33mNo se encontraron tareas para los criterios configurados.\x1b[0m\n');
-      return;
-    }
-
-    // Traer campos de todas las tareas para tener el resumen exacto por estado
     const rawItems = await client.fetchWorkItems(allIds);
     const byId = new Map<number, TaskRecord>();
     for (const wi of rawItems) {
-      const rec = mapWorkItemToTask(wi, opts.orgUrl);
+      const rec = mapWorkItemToTask(wi, config.orgUrl);
       byId.set(rec.id, rec);
     }
-
-    // Conservar el orden devuelto por la query (StartDate DESC, ChangedDate DESC)
     const allTasks = allIds.map((id) => byId.get(id)).filter((t): t is TaskRecord => Boolean(t));
 
-    // Resumen global por estado y tipo
-    const countByState = new Map<string, number>();
-    const countByType = new Map<string, number>();
-    for (const t of allTasks) {
-      countByState.set(t.state || 'Sin estado', (countByState.get(t.state || 'Sin estado') || 0) + 1);
-      countByType.set(t.workItemType, (countByType.get(t.workItemType) || 0) + 1);
-    }
+    // 2. Filtrar tareas del día evaluado (StartDate === dateStr)
+    const todayTasks = allTasks.filter((t) => t.startDateIso === opts.dateStr);
 
-    console.log('\n\x1b[1m--- RESUMEN POR ESTADO (TOTAL QUERY) ---\x1b[0m');
-    for (const [st, cnt] of countByState.entries()) {
-      console.log(`  • ${st.padEnd(18, ' ')}: ${cnt}`);
-    }
-    console.log('\x1b[1m--- RESUMEN POR TIPO ---\x1b[0m');
-    for (const [tp, cnt] of countByType.entries()) {
-      console.log(`  • ${tp.padEnd(18, ' ')}: ${cnt}`);
-    }
-
-    // Filtrar para detalle: por defecto solo tareas NO cerradas (activas), o todas si --all
-    const activeTasks = allTasks.filter((t) => !isClosedState(t.state));
-    const toDisplay = (opts.showAllStates ? allTasks : activeTasks).slice(0, opts.limit);
-
-    console.log(
-      `\n\x1b[34m[Discussion]\x1b[0m Consultando comentarios de las ${toDisplay.length} tarea(s) ${
-        opts.showAllStates ? 'más recientes' : 'activas (≠ Listo/Cerrado)'
-      }...`
-    );
-
-    await runWithConcurrency(toDisplay, MAX_CONCURRENT_COMMENTS, async (task) => {
+    // Enriquecer Discussion solo de las tareas del día
+    await runWithConcurrency(todayTasks, MAX_CONCURRENT_COMMENTS, async (task) => {
       if (!task.project) return;
       const disc = await client.fetchDiscussion(task.project, task.id);
       task.commentsCount = disc.count;
       task.lastComment = disc.last;
     });
 
+    console.log(`\x1b[32m[Total Query]\x1b[0m ${allTasks.length} tareas totales | \x1b[1m${todayTasks.length} tarea(s) para el día ${opts.dateStr}\x1b[0m`);
+
+    if (todayTasks.length === 0) {
+      console.log(`\n\x1b[33mNo se encontraron tareas con Start Date = ${opts.dateStr}.\x1b[0m\n`);
+      return;
+    }
+
+    // 3. Construir plan de cambios (distribución exacta de 8h + orden estricto 1..4)
+    const plans = buildActionPlans(todayTasks, mode, config);
+    const totalDistributed = plans.reduce((acc, p) => acc + p.allocatedHours, 0);
+    const tasksWithChanges = plans.filter((p) => p.changes.length > 0);
+
+    console.log(
+      `\x1b[36m[Horas Día  ]\x1b[0m ${todayTasks.length} tarea(s) -> distribución: [${plans
+        .map((p) => `${p.allocatedHours}h`)
+        .join(' + ')}] = \x1b[1m${totalDistributed}h\x1b[0m (meta: ${config.dailyHours}h)\n`
+    );
+
+    console.log('\x1b[1m==========================================================================\x1b[0m');
+    console.log(`\x1b[1m PLAN DE VALIDACIÓN Y CAMBIOS (${mode === 'OPEN' ? 'APERTURA < ' + config.closeCutoff : 'CIERRE >= ' + config.closeCutoff})\x1b[0m`);
+    console.log('\x1b[1m==========================================================================\x1b[0m');
+
+    for (const plan of plans) {
+      const t = plan.task;
+      console.log(`\n\x1b[1m[${t.id}]\x1b[0m (${t.workItemType}) — \x1b[1m${t.title}\x1b[0m`);
+      console.log(`  • Actual    : State=${t.state} | Activity=${t.activity} | Orig=${formatHours(t.originalEstimate)} | Rem=${formatHours(t.remainingWork)} | Comp=${formatHours(t.completedWork)} | Discussion=${t.commentsCount}`);
+
+      if (plan.skippedReason) {
+        console.log(`  • Acción    : \x1b[90m${plan.skippedReason}\x1b[0m`);
+      } else if (plan.changes.length === 0) {
+        console.log(`  • Acción    : \x1b[32m✔ Ya cumple todos los criterios (sin cambios necesarios)\x1b[0m`);
+      } else {
+        console.log(`  • Cambios a aplicar (en orden estricto):`);
+        for (const ch of plan.changes) {
+          console.log(
+            `      ${ch.step}. \x1b[33m${ch.fieldLabel}\x1b[0m: ${ch.from}  →  \x1b[32m\x1b[1m${ch.to}\x1b[0m  \x1b[90m(${ch.patchOp.op} ${ch.patchOp.path})\x1b[0m`
+          );
+        }
+      }
+    }
+
     console.log('\n\x1b[1m==========================================================================\x1b[0m');
     console.log(
-      `\x1b[1m DETALLE DE TAREAS (${opts.showAllStates ? `TODAS - mostrando ${toDisplay.length} de ${allTasks.length}` : `ACTIVAS ≠ Listo - ${activeTasks.length} encontradas`})\x1b[0m`
+      `  Resumen: ${tasksWithChanges.length} de ${plans.length} tarea(s) requieren cambios (${
+        plans.length - tasksWithChanges.length
+      } ya están al día).`
     );
     console.log('\x1b[1m==========================================================================\x1b[0m');
 
-    if (toDisplay.length === 0) {
-      console.log('\n\x1b[32m  No tienes tareas activas pendientes (todas están en Listo/Cerrado).\x1b[0m');
-      console.log('\x1b[90m  Usa `npm run tasks -- --all` para ver las tareas ya cerradas más recientes.\x1b[0m\n');
-    } else {
-      for (const t of toDisplay) {
-        const stateColor =
-          normalizeStr(t.state).includes('progreso') || normalizeStr(t.state) === 'active'
-            ? '\x1b[33m'
-            : isClosedState(t.state)
-            ? '\x1b[32m'
-            : '\x1b[36m';
+    if (tasksWithChanges.length === 0) {
+      console.log('\n\x1b[32m✔ No hay cambios pendientes por aplicar en Azure DevOps.\x1b[0m\n');
+      return;
+    }
 
-        console.log(`\n\x1b[1m[${t.id}]\x1b[0m (${t.workItemType}) — \x1b[1m${t.title}\x1b[0m`);
-        console.log(`  • Proyecto          : ${t.project} | HU Padre: ${t.parentId} | Inicio: ${t.startDate}`);
-        console.log(`  • State             : ${stateColor}${t.state}\x1b[0m`);
-        console.log(`  • Activity          : ${t.activity}`);
+    // 4. Modo simulación (sin tocar Azure)
+    if (!opts.applyChanges) {
+      console.log(
+        '\n\x1b[36m[Simulación]\x1b[0m Ningún cambio fue enviado a Azure DevOps (modo dry-run activo).'
+      );
+      if (mode === 'CLOSE') {
         console.log(
-          `  • Tiempos           : Original Estimate: \x1b[1m${formatHours(t.originalEstimate)}\x1b[0m | Remaining: \x1b[1m${formatHours(t.remainingWork)}\x1b[0m | Completed: \x1b[1m${formatHours(t.completedWork)}\x1b[0m`
+          '\x1b[90m  Nota: En modo real (--apply) después de las ' +
+            config.closeCutoff +
+            ', el sistema te pedirá confirmación explícita (s/N) antes de pasar las tareas a "Listo".\x1b[0m'
         );
-        if (t.lastComment) {
-          const preview =
-            t.lastComment.text.length > 140
-              ? t.lastComment.text.substring(0, 137) + '...'
-              : t.lastComment.text;
-          console.log(
-            `  • Discussion (${t.commentsCount})    : [${t.lastComment.date}] ${t.lastComment.author}: ${preview}`
-          );
-        } else {
-          console.log(`  • Discussion (0)    : Sin comentarios`);
-        }
       }
       console.log('');
+      return;
     }
+
+    // 5. Modo real (--apply): en modo CIERRE (>= 16:40) SIEMPRE pedir confirmación manual antes de guardar
+    if (mode === 'CLOSE') {
+      console.log(
+        `\n\x1b[33m[Confirmación requerida]\x1b[0m Estás a punto de cerrar ${tasksWithChanges.length} tarea(s) a estado "${config.doneState}".`
+      );
+      const confirmed = await promptConfirm('¿Confirmas guardar estos cambios en Azure DevOps? (s/N) > ');
+      if (!confirmed) {
+        console.log('\x1b[33m[Cancelado]\x1b[0m Operación cancelada por el usuario. No se modificó ninguna tarea.\n');
+        return;
+      }
+    }
+
+    // Aplicar PATCH en orden estricto por cada tarea
+    for (const plan of tasksWithChanges) {
+      const ops = plan.changes.map((c) => c.patchOp);
+      await client.patchWorkItem(plan.task.project, plan.task.id, ops);
+      console.log(`\x1b[32m✔ [${plan.task.id}]\x1b[0m Actualizada correctamente en Azure DevOps.`);
+    }
+    console.log('');
   } catch (error: any) {
     console.error(`\n\x1b[31m[Error]\x1b[0m ${error.message || error}`);
   } finally {
