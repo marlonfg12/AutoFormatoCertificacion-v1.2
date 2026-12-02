@@ -7,6 +7,7 @@
     "start": "tsx src/index.ts",
     "daily": "tsx src/daily-executions.ts",
     "bugs": "tsx src/bugs-report.ts",
+    "tasks": "tsx src/tasks-monitor.ts",
     "build": "tsc"
   },
   "dependencies": {

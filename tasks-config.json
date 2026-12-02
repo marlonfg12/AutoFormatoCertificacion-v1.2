@@ -1,0 +1,11 @@
+{
+  "orgUrl": "https://dev.azure.com/interrapidisimo",
+  "defaultProject": "PL - Portal Clientes",
+  "queryAcrossProjects": true,
+  "workItemTypes": [
+    "Task Adicionales",
+    "Task"
+  ],
+  "tester": "Marlon Brandon Florez Giraldo",
+  "maxDisplay": 30
+}
