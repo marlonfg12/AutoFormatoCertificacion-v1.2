@@ -73,7 +73,7 @@ async function main() {
     if (sharedCopyDir) {
       console.log(`☁  Copia compartida : \x1b[33m${sharedCopyDir}\x1b[0m`);
     }
-    console.log('\n\x1b[90mSiguiente paso (opcional): ejecuta /Analisis-bugs en tu asistente IA para diligenciar las secciones 4 y 5 del Markdown.\x1b[0m\n');
+    console.log('\n\x1b[90mSiguiente paso (opcional): ejecuta /Analisis-bugs en tu asistente IA para diligenciar las secciones 2 y 3 del Markdown.\x1b[0m\n');
   } catch (error: any) {
     console.error('\x1b[31m\n[Error]\x1b[0m', error.message || error);
     await BrowserManager.close();
