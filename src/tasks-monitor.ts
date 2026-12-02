@@ -4,6 +4,7 @@ import path from 'path';
 import readline from 'readline';
 import { loadEnv } from './storage';
 import { stripHtmlAndImages } from './bugs-extractor';
+import { TasksEvidenceCollector, CloseEvidenceBundle } from './tasks-evidence';
 
 /**
  * FASE 2 — Monitor y Gestor de Tareas Diarias (Task y Task Adicionales)
@@ -508,6 +509,11 @@ class HeadlessFirstAdoClient {
 
   constructor(private orgUrl: string, private defaultProject: string) {}
 
+  getContext(): BrowserContext {
+    if (!this.context) throw new Error('Contexto de navegador no inicializado.');
+    return this.context;
+  }
+
   private get headers(): Record<string, string> {
     return {
       Accept: 'application/json',
@@ -921,40 +927,134 @@ async function main() {
     );
     console.log('\x1b[1m==========================================================================\x1b[0m');
 
+    // 4. En modo CIERRE (>= 16:40), recolectar Bugs reportados/abiertos + Pantallazos + Escenarios ejecutados hoy
+    let closeBundle: CloseEvidenceBundle | null = null;
+    if (mode === 'CLOSE') {
+      console.log('\n\x1b[34m[Evidencias Cierre]\x1b[0m Consultando Bugs del usuario, escenarios ejecutados hoy y tomando pantallazos...');
+      const collector = new TasksEvidenceCollector(
+        client.getContext(),
+        config.orgUrl,
+        config.defaultProject,
+        config.queryAcrossProjects
+      );
+
+      const useMe =
+        !opts.testerQuery ||
+        normalizeStr(opts.testerQuery) === normalizeStr(currentUser.displayName) ||
+        normalizeStr(opts.testerQuery) === normalizeStr(currentUser.uniqueName);
+
+      closeBundle = await collector.collectForClose({
+        dateStr: opts.dateStr,
+        testerName: opts.testerQuery || currentUser.displayName,
+        testerEmail: useMe ? currentUser.uniqueName : '',
+        testerId: useMe ? currentUser.id : '',
+        useMeInWiql: useMe,
+        captureScreenshots: true,
+      });
+
+      // 4A. Alerta exclusiva en consola para Bugs en estado "En Pruebas"
+      if (closeBundle.bugsInTestingAlerts.length > 0) {
+        console.log('\n\x1b[43m\x1b[30m ⚠ ALERTA: BUGS EN ESTADO "EN PRUEBAS" (PENDIENTES POR VALIDAR/CERRAR) \x1b[0m');
+        for (const b of closeBundle.bugsInTestingAlerts) {
+          console.log(
+            `  \x1b[33m• Bug #${b.id}\x1b[0m (${b.state}) — ${b.title} | Start Date: ${b.startDateTimeDisplay}`
+          );
+          console.log(`    \x1b[90m${b.url}\x1b[0m`);
+        }
+      } else {
+        console.log('\n\x1b[32m[Alerta En Pruebas]\x1b[0m No tienes bugs pendientes en estado "En Pruebas".');
+      }
+
+      // 4B. Vista previa de los comentarios a publicar en Discussion
+      console.log('\n\x1b[1m==========================================================================\x1b[0m');
+      console.log(
+        `\x1b[1m COMENTARIOS PLANIFICADOS PARA DISCUSSION (${closeBundle.bugsForComments.length} Bug(s) + 1 Resumen Escenarios = ${closeBundle.comments.length} comentarios)\x1b[0m`
+      );
+      console.log('\x1b[1m==========================================================================\x1b[0m');
+
+      for (const c of closeBundle.comments) {
+        const tag =
+          c.kind === 'bug'
+            ? `\x1b[35m[Comentario #${c.index} — Bug #${c.bugId}]\x1b[0m`
+            : `\x1b[36m[Comentario #${c.index} — Último comentario: Escenarios Ejecutados Hoy]\x1b[0m`;
+        console.log(`\n${tag}`);
+        for (const line of c.previewText.split('\n')) {
+          console.log(`  ${line}`);
+        }
+        if (c.screenshotPath) {
+          console.log(`  \x1b[32m✔ Pantallazo capturado:\x1b[0m ${c.screenshotPath}`);
+        }
+      }
+      console.log('');
+    }
+
     if (tasksWithChanges.length === 0) {
       console.log('\n\x1b[32m✔ No hay cambios pendientes por aplicar en Azure DevOps.\x1b[0m\n');
       return;
     }
 
-    // 4. Modo simulación (sin tocar Azure)
+    // 5. Modo simulación (sin tocar Azure)
     if (!opts.applyChanges) {
       console.log(
-        '\n\x1b[36m[Simulación]\x1b[0m Ningún cambio fue enviado a Azure DevOps (modo dry-run activo).'
+        '\n\x1b[36m[Simulación]\x1b[0m Ningún cambio ni comentario fue enviado a Azure DevOps (modo dry-run activo).'
       );
       if (mode === 'CLOSE') {
         console.log(
           '\x1b[90m  Nota: En modo real (--apply) después de las ' +
             config.closeCutoff +
-            ', el sistema te pedirá confirmación explícita (s/N) antes de pasar las tareas a "Listo".\x1b[0m'
+            ', el sistema te pedirá confirmación explícita (s/N) antes de publicar los comentarios y pasar las tareas a "Listo".\x1b[0m'
         );
       }
       console.log('');
       return;
     }
 
-    // 5. Modo real (--apply): en modo CIERRE (>= 16:40) SIEMPRE pedir confirmación manual antes de guardar
+    // 6. Modo real (--apply): en modo CIERRE (>= 16:40) SIEMPRE pedir confirmación manual antes de guardar
     if (mode === 'CLOSE') {
       console.log(
-        `\n\x1b[33m[Confirmación requerida]\x1b[0m Estás a punto de cerrar ${tasksWithChanges.length} tarea(s) a estado "${config.doneState}".`
+        `\n\x1b[33m[Confirmación requerida]\x1b[0m Estás a punto de publicar ${
+          closeBundle?.comments.length || 0
+        } comentario(s) y cerrar ${tasksWithChanges.length} tarea(s) a estado "${config.doneState}".`
       );
       const confirmed = await promptConfirm('¿Confirmas guardar estos cambios en Azure DevOps? (s/N) > ');
       if (!confirmed) {
         console.log('\x1b[33m[Cancelado]\x1b[0m Operación cancelada por el usuario. No se modificó ninguna tarea.\n');
         return;
       }
+
+      // Publicar comentarios (1 por bug con su pantallazo + 1 con los escenarios ejecutados)
+      if (closeBundle && closeBundle.comments.length > 0) {
+        const collector = new TasksEvidenceCollector(
+          client.getContext(),
+          config.orgUrl,
+          config.defaultProject,
+          config.queryAcrossProjects
+        );
+
+        // Subir cada pantallazo una sola vez por proyecto para reutilizar su URL
+        const uploadedImgByKey = new Map<string, string>();
+        for (const plan of tasksWithChanges) {
+          for (const comment of closeBundle.comments) {
+            let finalHtml = comment.htmlBody;
+            if (comment.screenshotPath && fs.existsSync(comment.screenshotPath)) {
+              const cacheKey = `${plan.task.project}::${comment.screenshotPath}`;
+              let imgUrl = uploadedImgByKey.get(cacheKey);
+              if (!imgUrl) {
+                imgUrl = await collector.uploadScreenshot(plan.task.project, comment.screenshotPath);
+                uploadedImgByKey.set(cacheKey, imgUrl);
+              }
+              finalHtml = finalHtml.replace('__IMG_URL__', imgUrl);
+            }
+            await collector.postComment(plan.task.project, plan.task.id, finalHtml);
+          }
+          console.log(
+            `\x1b[36m💬 [${plan.task.id}]\x1b[0m ${closeBundle.comments.length} comentario(s) publicados en Discussion.`
+          );
+        }
+      }
     }
 
-    // Aplicar PATCH en orden estricto por cada tarea
+    // Aplicar PATCH en orden estricto por cada tarea (State siempre al final)
     for (const plan of tasksWithChanges) {
       const ops = plan.changes.map((c) => c.patchOp);
       await client.patchWorkItem(plan.task.project, plan.task.id, ops);
