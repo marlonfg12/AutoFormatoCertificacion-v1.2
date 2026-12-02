@@ -44,6 +44,7 @@ export interface CloseEvidenceBundle {
   bugsInTestingAlerts: BugEvidenceItem[];
   dailyScenarios: DailyScenarioItem[];
   comments: PlannedDiscussionComment[];
+  tempScreenshotsDir?: string;
 }
 
 function normalizeStr(s: string): string {
@@ -167,13 +168,14 @@ export class TasksEvidenceCollector {
       }
     }
 
-    // B. Tomar pantallazo headless de cada bug que irá como comentario
+    // B. Tomar pantallazo headless temporal de cada bug que irá como comentario
+    let tempScreenshotsDir: string | undefined;
     if (params.captureScreenshots && bugsForComments.length > 0) {
-      const previewDir = path.resolve(process.cwd(), 'output', 'tasks', 'previews', params.dateStr);
-      if (!fs.existsSync(previewDir)) {
-        fs.mkdirSync(previewDir, { recursive: true });
+      tempScreenshotsDir = path.resolve(process.cwd(), '.temp', 'tasks-screenshots', params.dateStr);
+      if (!fs.existsSync(tempScreenshotsDir)) {
+        fs.mkdirSync(tempScreenshotsDir, { recursive: true });
       }
-      await this.captureBugScreenshots(bugsForComments, previewDir);
+      await this.captureBugScreenshots(bugsForComments, tempScreenshotsDir);
     }
 
     // C. Consultar escenarios ejecutados en el día (misma lógica de Daily Executions)
@@ -278,7 +280,18 @@ export class TasksEvidenceCollector {
       bugsInTestingAlerts,
       dailyScenarios,
       comments,
+      tempScreenshotsDir,
     };
+  }
+
+  static cleanupTempScreenshots(dir?: string): boolean {
+    if (!dir || !fs.existsSync(dir)) return false;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private async fetchUserBugs(

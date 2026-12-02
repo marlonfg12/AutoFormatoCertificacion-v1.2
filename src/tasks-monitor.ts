@@ -823,7 +823,7 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
 
 async function main() {
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m');
-  console.log('\x1b[1m\x1b[36m   GESTOR DE TAREAS DIARIAS (FASE 2) - AZURE DEVOPS (HEADLESS-FIRST)      \x1b[0m');
+  console.log('\x1b[1m\x1b[36m   GESTOR DE TAREAS DIARIAS (FASE 4) - AZURE DEVOPS (HEADLESS-FIRST)      \x1b[0m');
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m\n');
 
   const config = loadTasksConfig();
@@ -965,27 +965,25 @@ async function main() {
         console.log('\n\x1b[32m[Alerta En Pruebas]\x1b[0m No tienes bugs pendientes en estado "En Pruebas".');
       }
 
-      // 4B. Vista previa de los comentarios a publicar en Discussion
-      console.log('\n\x1b[1m==========================================================================\x1b[0m');
-      console.log(
-        `\x1b[1m COMENTARIOS PLANIFICADOS PARA DISCUSSION (${closeBundle.bugsForComments.length} Bug(s) + 1 Resumen Escenarios = ${closeBundle.comments.length} comentarios)\x1b[0m`
-      );
-      console.log('\x1b[1m==========================================================================\x1b[0m');
+      // 4B. Resumen compacto en consola (sin saturar con el texto completo de cada comentario)
+      const activeDayPlans = plans.filter((p) => !p.skippedReason);
+      const bugsCreatedTodayCount = closeBundle.bugsForComments.filter((b) => b.isCreatedToday).length;
+      const bugsPendingPrevCount = closeBundle.bugsForComments.length - bugsCreatedTodayCount;
 
-      for (const c of closeBundle.comments) {
-        const tag =
-          c.kind === 'bug'
-            ? `\x1b[35m[Comentario #${c.index} — Bug #${c.bugId}]\x1b[0m`
-            : `\x1b[36m[Comentario #${c.index} — Último comentario: Escenarios Ejecutados Hoy]\x1b[0m`;
-        console.log(`\n${tag}`);
-        for (const line of c.previewText.split('\n')) {
-          console.log(`  ${line}`);
-        }
-        if (c.screenshotPath) {
-          console.log(`  \x1b[32m✔ Pantallazo capturado:\x1b[0m ${c.screenshotPath}`);
-        }
-      }
-      console.log('');
+      console.log('\n\x1b[1m==========================================================================\x1b[0m');
+      console.log('\x1b[1m RESUMEN DE CIERRE DE JORNADA\x1b[0m');
+      console.log('\x1b[1m==========================================================================\x1b[0m');
+      console.log(`  • Escenarios ejecutados hoy   : \x1b[1m${closeBundle.dailyScenarios.length}\x1b[0m`);
+      console.log(
+        `  • Bugs incluidos              : \x1b[1m${closeBundle.bugsForComments.length}\x1b[0m (Hoy: ${bugsCreatedTodayCount} | Abiertos previos: ${bugsPendingPrevCount})`
+      );
+      console.log(
+        `  • Comentarios por tarea       : \x1b[1m${closeBundle.comments.length}\x1b[0m (${closeBundle.bugsForComments.length} bug(s) + 1 resumen escenarios)`
+      );
+      console.log(
+        `  • Tareas a comentar y cerrar  : \x1b[1m${activeDayPlans.length}\x1b[0m tarea(s) (los ${closeBundle.comments.length} comentarios irán en cada una)`
+      );
+      console.log('\x1b[1m==========================================================================\x1b[0m\n');
     }
 
     if (tasksWithChanges.length === 0) {
@@ -995,70 +993,123 @@ async function main() {
 
     // 5. Modo simulación (sin tocar Azure)
     if (!opts.applyChanges) {
+      if (mode === 'CLOSE') {
+        const activeDayPlans = plans.filter((p) => !p.skippedReason);
+        console.log('\x1b[1mTareas donde se agregarían los comentarios y pasos previos antes de confirmar "Listo":\x1b[0m');
+        for (const p of activeDayPlans) {
+          console.log(`  • [${p.task.id}] ${p.task.title}`);
+          console.log(`    \x1b[36m${p.task.url}\x1b[0m`);
+        }
+        if (closeBundle?.tempScreenshotsDir) {
+          console.log(
+            `\n\x1b[90m  Pantallazos temporales generados en: ${closeBundle.tempScreenshotsDir} (se eliminarán automáticamente al confirmar cierre en --apply).\x1b[0m`
+          );
+        }
+      }
       console.log(
         '\n\x1b[36m[Simulación]\x1b[0m Ningún cambio ni comentario fue enviado a Azure DevOps (modo dry-run activo).'
       );
       if (mode === 'CLOSE') {
         console.log(
-          '\x1b[90m  Nota: En modo real (--apply) después de las ' +
+          '\x1b[90m  En modo real (--apply) después de las ' +
             config.closeCutoff +
-            ', el sistema te pedirá confirmación explícita (s/N) antes de publicar los comentarios y pasar las tareas a "Listo".\x1b[0m'
+            ': primero guarda comentarios y horas (pasos 1-3), te muestra los enlaces para validar en Azure y luego te pide confirmación (s/N) para pasar a "Listo" y borrar los pantallazos temporales.\x1b[0m'
         );
       }
       console.log('');
       return;
     }
 
-    // 6. Modo real (--apply): en modo CIERRE (>= 16:40) SIEMPRE pedir confirmación manual antes de guardar
-    if (mode === 'CLOSE') {
-      console.log(
-        `\n\x1b[33m[Confirmación requerida]\x1b[0m Estás a punto de publicar ${
-          closeBundle?.comments.length || 0
-        } comentario(s) y cerrar ${tasksWithChanges.length} tarea(s) a estado "${config.doneState}".`
-      );
-      const confirmed = await promptConfirm('¿Confirmas guardar estos cambios en Azure DevOps? (s/N) > ');
-      if (!confirmed) {
-        console.log('\x1b[33m[Cancelado]\x1b[0m Operación cancelada por el usuario. No se modificó ninguna tarea.\n');
-        return;
+    // 6. Modo real (--apply)
+    if (mode === 'OPEN') {
+      // APERTURA (< 16:40): aplicar pasos 1 -> 4 en orden estricto (State siempre al final)
+      for (const plan of tasksWithChanges) {
+        const ops = plan.changes.map((c) => c.patchOp);
+        await client.patchWorkItem(plan.task.project, plan.task.id, ops);
+        console.log(`\x1b[32m✔ [${plan.task.id}]\x1b[0m Actualizada correctamente en Azure DevOps.`);
       }
-
-      // Publicar comentarios (1 por bug con su pantallazo + 1 con los escenarios ejecutados)
-      if (closeBundle && closeBundle.comments.length > 0) {
-        const collector = new TasksEvidenceCollector(
-          client.getContext(),
-          config.orgUrl,
-          config.defaultProject,
-          config.queryAcrossProjects
-        );
-
-        // Subir cada pantallazo una sola vez por proyecto para reutilizar su URL
-        const uploadedImgByKey = new Map<string, string>();
-        for (const plan of tasksWithChanges) {
-          for (const comment of closeBundle.comments) {
-            let finalHtml = comment.htmlBody;
-            if (comment.screenshotPath && fs.existsSync(comment.screenshotPath)) {
-              const cacheKey = `${plan.task.project}::${comment.screenshotPath}`;
-              let imgUrl = uploadedImgByKey.get(cacheKey);
-              if (!imgUrl) {
-                imgUrl = await collector.uploadScreenshot(plan.task.project, comment.screenshotPath);
-                uploadedImgByKey.set(cacheKey, imgUrl);
-              }
-              finalHtml = finalHtml.replace('__IMG_URL__', imgUrl);
-            }
-            await collector.postComment(plan.task.project, plan.task.id, finalHtml);
-          }
-          console.log(
-            `\x1b[36m💬 [${plan.task.id}]\x1b[0m ${closeBundle.comments.length} comentario(s) publicados en Discussion.`
-          );
-        }
-      }
+      console.log('');
+      return;
     }
 
-    // Aplicar PATCH en orden estricto por cada tarea (State siempre al final)
-    for (const plan of tasksWithChanges) {
-      const ops = plan.changes.map((c) => c.patchOp);
-      await client.patchWorkItem(plan.task.project, plan.task.id, ops);
-      console.log(`\x1b[32m✔ [${plan.task.id}]\x1b[0m Actualizada correctamente en Azure DevOps.`);
+    // CIERRE (>= 16:40) EN 2 ETAPAS:
+    //   ETAPA 1: Guardar TODOS los comentarios en TODAS las tareas del día + aplicar campos previos (pasos 1-3, SIN cambiar State aún)
+    //   ETAPA 2: Mostrar enlaces de las tareas para revisión manual y pedir confirmación (s/N) para pasar State -> Listo y eliminar pantallazos temporales
+    const activeDayPlans = plans.filter((p) => !p.skippedReason);
+    const collector = new TasksEvidenceCollector(
+      client.getContext(),
+      config.orgUrl,
+      config.defaultProject,
+      config.queryAcrossProjects
+    );
+
+    const uploadedImgByKey = new Map<string, string>();
+    const tasksUpdatedInStage1: TaskActionPlan[] = [];
+
+    console.log('\x1b[34m[Etapa 1/2 — Pre-cierre]\x1b[0m Publicando comentarios y guardando campos previos (sin cerrar estado aún)...\n');
+
+    for (const plan of activeDayPlans) {
+      // 1A. Publicar todos los comentarios en la tarea
+      if (closeBundle && closeBundle.comments.length > 0) {
+        for (const comment of closeBundle.comments) {
+          let finalHtml = comment.htmlBody;
+          if (comment.screenshotPath && fs.existsSync(comment.screenshotPath)) {
+            const cacheKey = `${plan.task.project}::${comment.screenshotPath}`;
+            let imgUrl = uploadedImgByKey.get(cacheKey);
+            if (!imgUrl) {
+              imgUrl = await collector.uploadScreenshot(plan.task.project, comment.screenshotPath);
+              uploadedImgByKey.set(cacheKey, imgUrl);
+            }
+            finalHtml = finalHtml.replace('__IMG_URL__', imgUrl);
+          }
+          await collector.postComment(plan.task.project, plan.task.id, finalHtml);
+        }
+      }
+
+      // 1B. Guardar pasos previos al cambio de estado (Activity, Original Estimate, Remaining=0, Completed=Original)
+      const preStateOps = plan.changes.filter((c) => c.step < 4).map((c) => c.patchOp);
+      if (preStateOps.length > 0) {
+        await client.patchWorkItem(plan.task.project, plan.task.id, preStateOps);
+      }
+
+      tasksUpdatedInStage1.push(plan);
+      console.log(
+        `\x1b[32m✔ [${plan.task.id}]\x1b[0m ${closeBundle?.comments.length || 0} comentario(s) y campos previos guardados — \x1b[1m${plan.task.title}\x1b[0m`
+      );
+      console.log(`    \x1b[36m${plan.task.url}\x1b[0m`);
+    }
+
+    // ETAPA 2: Confirmación manual para cambiar State -> Listo y eliminar pantallazos temporales
+    console.log(
+      '\n\x1b[33m[Etapa 2/2 — Validación previa al cierre]\x1b[0m Puedes ingresar a los enlaces anteriores en Azure DevOps para revisar los comentarios adjuntos o agregar información adicional antes de cerrar.'
+    );
+    const confirmed = await promptConfirm(
+      `¿Confirmas cambiar el estado de estas ${tasksUpdatedInStage1.length} tarea(s) a "${config.doneState}" y eliminar los pantallazos temporales? (s/N) > `
+    );
+
+    if (!confirmed) {
+      console.log(
+        `\n\x1b[33m[En espera]\x1b[0m Los comentarios y horas ya quedaron guardados en las tareas, pero su estado NO se cambió a "${config.doneState}".`
+      );
+      console.log(
+        '\x1b[90m  Nota: Puedes cerrarlas manualmente en Azure DevOps cuando termines tu revisión.\x1b[0m\n'
+      );
+      return;
+    }
+
+    for (const plan of tasksUpdatedInStage1) {
+      const stateOps = plan.changes.filter((c) => c.step === 4).map((c) => c.patchOp);
+      if (stateOps.length > 0) {
+        await client.patchWorkItem(plan.task.project, plan.task.id, stateOps);
+      }
+      console.log(`\x1b[32m✔ [${plan.task.id}]\x1b[0m Cerrada en estado "${config.doneState}".`);
+    }
+
+    if (closeBundle?.tempScreenshotsDir) {
+      const deleted = TasksEvidenceCollector.cleanupTempScreenshots(closeBundle.tempScreenshotsDir);
+      if (deleted) {
+        console.log('\x1b[36m[Limpieza]\x1b[0m Pantallazos temporales eliminados correctamente.');
+      }
     }
     console.log('');
   } catch (error: any) {
