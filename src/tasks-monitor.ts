@@ -30,7 +30,7 @@ const API_VERSION = '7.1';
 const CONFIG_FILE = 'tasks-config.json';
 const SESSION_DIR = path.resolve(process.cwd(), '.browser-session');
 const BOGOTA_TIMEZONE = 'America/Bogota';
-const MAX_WIT_BATCH = 150;
+const MAX_WIT_BATCH = 80;
 const MAX_CONCURRENT_COMMENTS = 5;
 
 interface TasksConfig {
@@ -655,17 +655,26 @@ class HeadlessFirstAdoClient {
 
   async getJson<T>(url: string): Promise<T> {
     if (!this.context) throw new Error('Contexto de navegador no inicializado.');
-    const res = await this.context.request.get(url, {
-      headers: this.headers,
-      failOnStatusCode: false,
-      timeout: 45000,
-    });
-    const ct = res.headers()['content-type'] || '';
-    const text = await res.text();
-    if (res.status() >= 400 || ct.includes('text/html')) {
-      throw new Error(`HTTP ${res.status()} en GET ${url}: ${text.substring(0, 250)}`);
+    let lastErr: any;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await this.context.request.get(url, {
+          headers: this.headers,
+          failOnStatusCode: false,
+          timeout: 45000,
+        });
+        const ct = res.headers()['content-type'] || '';
+        const text = await res.text();
+        if (res.status() >= 400 || ct.includes('text/html')) {
+          throw new Error(`HTTP ${res.status()} en GET ${url}: ${text.substring(0, 250)}`);
+        }
+        return JSON.parse(text) as T;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1200));
+      }
     }
-    return JSON.parse(text) as T;
+    throw lastErr;
   }
 
   /**
@@ -823,7 +832,7 @@ function mapWorkItemToTask(wi: any, orgUrl: string): TaskRecord {
 
 async function main() {
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m');
-  console.log('\x1b[1m\x1b[36m   GESTOR DE TAREAS DIARIAS (FASE 4) - AZURE DEVOPS (HEADLESS-FIRST)      \x1b[0m');
+  console.log('\x1b[1m\x1b[36m   GESTOR DE TAREAS DIARIAS (FASE 5) - AZURE DEVOPS (HEADLESS-FIRST)      \x1b[0m');
   console.log('\x1b[1m\x1b[36m==========================================================================\x1b[0m\n');
 
   const config = loadTasksConfig();
@@ -978,7 +987,17 @@ async function main() {
         `  • Bugs incluidos              : \x1b[1m${closeBundle.bugsForComments.length}\x1b[0m (Hoy: ${bugsCreatedTodayCount} | Abiertos previos: ${bugsPendingPrevCount})`
       );
       console.log(
-        `  • Comentarios por tarea       : \x1b[1m${closeBundle.comments.length}\x1b[0m (${closeBundle.bugsForComments.length} bug(s) + 1 resumen escenarios)`
+        `  • Progress Reports (Plan+Cfg) : \x1b[1m${closeBundle.progressReports.length}\x1b[0m`
+      );
+      for (const pr of closeBundle.progressReports) {
+        console.log(
+          `      - ${pr.planName} | Config: ${pr.configurationName || 'Todas'}${
+            pr.screenshotPath ? ` ✔ (${path.basename(pr.screenshotPath)})` : ' (sin captura)'
+          }`
+        );
+      }
+      console.log(
+        `  • Comentarios por tarea       : \x1b[1m${closeBundle.comments.length}\x1b[0m (${closeBundle.bugsForComments.length} bug(s) + ${closeBundle.progressReports.length} progress report(s) + 1 resumen escenarios)`
       );
       console.log(
         `  • Tareas a comentar y cerrar  : \x1b[1m${activeDayPlans.length}\x1b[0m tarea(s) (los ${closeBundle.comments.length} comentarios irán en cada una)`

@@ -86,11 +86,15 @@ Valida el estado y aplica cambios únicamente si algún campo difiere, respetand
 2. **Bugs creados por el usuario en cualquier fecha anterior que NO estén en `Listo`:**
    * Si están en `Por hacer`, `En progreso`, etc. → generan su comentario individual indicando estado, `Start Date`, que *aún no se soluciona* y su pantallazo.
    * Si están en **`En Pruebas`** → **NO** generan comentario; muestran únicamente una **alerta destacada en consola** con ID, título y enlace para avisarte que tienes un bug pendiente por validar/cerrar.
-3. **Último comentario en `Discussion` (Escenarios ejecutados hoy):**
+3. **Progress Report (`Test Plan + Configuration`):**
+   * Desde los escenarios ejecutados en el día se detectan automáticamente todas las combinaciones únicas de **Test Plan** y **Configuration** (ej. `QA`, `Apitesting`). Si en el día se ejecutaron escenarios en 2 o más Test Plans/Configuraciones distintas, se toma un pantallazo para cada combinación.
+   * Playwright headless navega a `/_testManagement/analytics/progressreport`, aplica únicamente los filtros de **Test Plan** y **Configuration**, espera a que rendericen las gráficas (`Summary`, `Outcome trend`, `Details`) y guarda el pantallazo temporal (`progress_report_<planId>_<config>.png`).
+   * Cada Progress Report se publica como un comentario individual en `Discussion` con su imagen incrustada y se elimina automáticamente al confirmar el cierre.
+4. **Último comentario en `Discussion` (Escenarios ejecutados hoy):**
    * Reutiliza la lógica de `Daily Executions` (excluyendo `Pending` cuando el mismo escenario ya tiene otro estado en el día).
    * Agrega un último comentario listando los escenarios ejecutados hoy, sus estados y una breve descripción de la ejecución.
-4. **Replicación en todas las tareas del día:**
-   * Todos los comentarios generados (`N` bugs + `1` resumen de escenarios) se publican en **todas** las tareas activas del día (ej. 5 comentarios en cada una de las 4 tareas).
+5. **Replicación en todas las tareas del día:**
+   * Todos los comentarios generados (`N` bugs + `M` progress reports + `1` resumen de escenarios) se publican en **todas** las tareas activas del día.
 
 #### Cierre en 2 Etapas (Con Validación Manual y Limpieza de Temporales)
 Al ejecutar en modo real (`--apply`) desde las `16:40`:

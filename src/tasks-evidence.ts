@@ -28,11 +28,20 @@ export interface DailyScenarioItem {
   title: string;
   outcome: string;
   timeCo: string;
+  planId?: string;
+  configurationName?: string;
+}
+
+export interface ProgressReportItem {
+  planId: string;
+  planName: string;
+  configurationName: string;
+  screenshotPath?: string;
 }
 
 export interface PlannedDiscussionComment {
   index: number;
-  kind: 'bug' | 'scenarios';
+  kind: 'bug' | 'progress-report' | 'scenarios';
   bugId?: number;
   screenshotPath?: string;
   previewText: string;
@@ -43,6 +52,7 @@ export interface CloseEvidenceBundle {
   bugsForComments: BugEvidenceItem[];
   bugsInTestingAlerts: BugEvidenceItem[];
   dailyScenarios: DailyScenarioItem[];
+  progressReports: ProgressReportItem[];
   comments: PlannedDiscussionComment[];
   tempScreenshotsDir?: string;
 }
@@ -168,17 +178,7 @@ export class TasksEvidenceCollector {
       }
     }
 
-    // B. Tomar pantallazo headless temporal de cada bug que irá como comentario
-    let tempScreenshotsDir: string | undefined;
-    if (params.captureScreenshots && bugsForComments.length > 0) {
-      tempScreenshotsDir = path.resolve(process.cwd(), '.temp', 'tasks-screenshots', params.dateStr);
-      if (!fs.existsSync(tempScreenshotsDir)) {
-        fs.mkdirSync(tempScreenshotsDir, { recursive: true });
-      }
-      await this.captureBugScreenshots(bugsForComments, tempScreenshotsDir);
-    }
-
-    // C. Consultar escenarios ejecutados en el día (misma lógica de Daily Executions)
+    // B. Consultar escenarios ejecutados en el día (misma lógica de Daily Executions)
     const dailyScenarios = await this.fetchDailyExecutedScenarios(
       params.dateStr,
       params.testerName,
@@ -186,7 +186,26 @@ export class TasksEvidenceCollector {
       params.testerId
     );
 
-    // D. Construir la lista de comentarios (1 comentario por cada Bug + 1 comentario final de escenarios)
+    // C. Resolver combinaciones únicas de (Test Plan + Configuration) desde los escenarios ejecutados hoy
+    const progressReports = await this.resolveProgressReportTargets(dailyScenarios);
+
+    // D. Tomar pantallazos headless temporales (Bugs + Progress Reports)
+    let tempScreenshotsDir: string | undefined;
+    if (params.captureScreenshots && (bugsForComments.length > 0 || progressReports.length > 0)) {
+      tempScreenshotsDir = path.resolve(process.cwd(), '.temp', 'tasks-screenshots', params.dateStr);
+      if (!fs.existsSync(tempScreenshotsDir)) {
+        fs.mkdirSync(tempScreenshotsDir, { recursive: true });
+      }
+      if (bugsForComments.length > 0) {
+        await this.captureBugScreenshots(bugsForComments, tempScreenshotsDir);
+      }
+      if (progressReports.length > 0) {
+        await this.captureProgressReports(progressReports, tempScreenshotsDir);
+      }
+    }
+
+    // E. Construir la lista de comentarios:
+    //    (1 por cada Bug + 1 por cada Progress Report + 1 comentario final de escenarios)
     const comments: PlannedDiscussionComment[] = [];
     let commentIdx = 1;
 
@@ -221,6 +240,31 @@ export class TasksEvidenceCollector {
         kind: 'bug',
         bugId: bug.id,
         screenshotPath: bug.screenshotPath,
+        previewText: previewLines.join('\n'),
+        htmlBody: htmlParts.join('\n'),
+      });
+    }
+
+    // Comentario(s) de Progress Report (solo Test Plan + Configuration)
+    for (const pr of progressReports) {
+      const cfgLabel = pr.configurationName || 'Todas';
+      const previewLines = [
+        `Progress Report — Test Plan: ${pr.planName} (ID: ${pr.planId})`,
+        `Configuración: ${cfgLabel}`,
+        pr.screenshotPath ? `Pantallazo: ${path.basename(pr.screenshotPath)}` : 'Pantallazo: No disponible',
+      ];
+      const htmlParts: string[] = [
+        `<div><strong>Progress Report — ${escapeHtml(pr.planName)}</strong></div>`,
+        `<div><strong>Configuración:</strong> ${escapeHtml(cfgLabel)} &nbsp;|&nbsp; <strong>Fecha:</strong> ${escapeHtml(params.dateStr)}</div>`,
+      ];
+      if (pr.screenshotPath) {
+        htmlParts.push(`<div><br/><img src="__IMG_URL__" alt="Progress Report ${escapeHtml(pr.planName)}" /></div>`);
+      }
+
+      comments.push({
+        index: commentIdx++,
+        kind: 'progress-report',
+        screenshotPath: pr.screenshotPath,
         previewText: previewLines.join('\n'),
         htmlBody: htmlParts.join('\n'),
       });
@@ -279,6 +323,7 @@ export class TasksEvidenceCollector {
       bugsForComments,
       bugsInTestingAlerts,
       dailyScenarios,
+      progressReports,
       comments,
       tempScreenshotsDir,
     };
@@ -431,8 +476,208 @@ export class TasksEvidenceCollector {
   }
 
   /**
-   * Consulta escenarios ejecutados en el día por el usuario (misma lógica de daily-executions.ts,
-   * incluyendo exclusión de Pending cuando el mismo TC tiene otro estado en el día).
+   * Resuelve los pares únicos (Test Plan + Configuration) a partir de los escenarios ejecutados hoy.
+   */
+  private async resolveProgressReportTargets(
+    dailyScenarios: DailyScenarioItem[]
+  ): Promise<ProgressReportItem[]> {
+    const projectBaseUrl = `${this.orgUrl}/${encodeURIComponent(this.defaultProject)}`;
+    const uniquePairs = new Map<string, { planId: string; configurationName: string }>();
+
+    for (const sc of dailyScenarios) {
+      if (!sc.planId) continue;
+      const cfg = (sc.configurationName || '').trim();
+      const key = `${sc.planId}::${normalizeStr(cfg)}`;
+      if (!uniquePairs.has(key)) {
+        uniquePairs.set(key, { planId: sc.planId, configurationName: cfg });
+      }
+    }
+
+    const planNameCache = new Map<string, string>();
+    const out: ProgressReportItem[] = [];
+
+    for (const { planId, configurationName } of uniquePairs.values()) {
+      let planName = planNameCache.get(planId);
+      if (!planName) {
+        try {
+          const plan = await this.getJson<any>(
+            `${projectBaseUrl}/_apis/testplan/plans/${planId}?api-version=${API_VERSION}`
+          );
+          planName = String(plan?.name || `Test Plan ${planId}`).trim();
+        } catch {
+          planName = `Test Plan ${planId}`;
+        }
+        planNameCache.set(planId, planName);
+      }
+
+      out.push({ planId, planName, configurationName });
+    }
+
+    return out;
+  }
+
+  /**
+   * Navega a la URL verificada /_testManagement/analytics/progressreport en modo headless (1440x900),
+   * aplica ÚNICAMENTE los filtros de Test Plan + Configuration y toma el pantallazo de cada combinación.
+   */
+  private async captureProgressReports(items: ProgressReportItem[], outDir: string): Promise<void> {
+    let page: Page | null = null;
+    try {
+      page = await this.context.newPage();
+      page.setDefaultTimeout(12000);
+      await page.setViewportSize({ width: 1440, height: 900 });
+
+      const reportUrl = `${this.orgUrl}/${encodeURIComponent(
+        this.defaultProject
+      )}/_testManagement/analytics/progressreport`;
+
+      await page.goto(reportUrl, { waitUntil: 'domcontentloaded', timeout: 35000 });
+      await page.waitForSelector('text=Summary', { timeout: 20000 }).catch(() => {});
+      await page.waitForTimeout(2000);
+
+      for (const item of items) {
+        try {
+          // 1. Filtrar Test Plan (selector verificado: button[aria-label^="Test Plans"])
+          await this.selectProgressFilter(
+            page,
+            'button[aria-label^="Test Plans"]',
+            item.planName,
+            true
+          );
+          await page.waitForTimeout(1200);
+
+          // 2. Filtrar Configuration (selector verificado: button[aria-label^="Configuration"])
+          if (item.configurationName) {
+            await this.selectProgressFilter(
+              page,
+              'button[aria-label^="Configuration"]',
+              item.configurationName,
+              true
+            );
+            await page.waitForTimeout(1800);
+          }
+
+          // Quitar foco azul del botón de filtro sin hacer clic en enlaces de la página
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()).catch(() => {});
+          await page.waitForSelector('svg', { timeout: 10000 }).catch(() => {});
+          await page.waitForTimeout(1800);
+
+          const safeCfg = (item.configurationName || 'all')
+            .replace(/[\\/:*?"<>|\s]+/g, '_')
+            .substring(0, 30);
+          const filePath = path.join(outDir, `progress_report_${item.planId}_${safeCfg}.png`);
+          await page.screenshot({ path: filePath, fullPage: false });
+          item.screenshotPath = filePath;
+        } catch (err: any) {
+          console.warn(
+            `\x1b[33m[Aviso Progress Report]\x1b[0m No se pudo capturar Progress Report para "${item.planName}" (${item.configurationName}): ${err.message}`
+          );
+        }
+      }
+    } finally {
+      if (page) {
+        await page.close().catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Abre un dropdown específico de /_testManagement/analytics/progressreport, limpia cualquier
+   * selección previa si difiere y selecciona exactamente `targetValue`.
+   */
+  private async selectProgressFilter(
+    page: Page,
+    triggerSelector: string,
+    targetValue: string,
+    clearExisting: boolean
+  ): Promise<void> {
+    const trigger = page.locator(triggerSelector).first();
+    if (!(await trigger.isVisible().catch(() => false))) return;
+
+    const currentText = normalizeStr((await trigger.innerText().catch(() => '')) || '');
+    const targetNorm = normalizeStr(targetValue);
+    if (currentText === targetNorm) {
+      return;
+    }
+
+    await trigger.click();
+    await page.waitForTimeout(600);
+
+    // Desmarcar opciones previamente seleccionadas en el listbox abierto (si aplica)
+    if (clearExisting) {
+      const clearBtn = page
+        .locator('.bolt-dropdown-callout button:has-text("Clear"), .bolt-callout-content button:has-text("Clear")')
+        .first();
+      if (await clearBtn.isVisible().catch(() => false)) {
+        await clearBtn.click().catch(() => {});
+        await page.waitForTimeout(300);
+      } else {
+        const checkedOpts = page.locator(
+          '[role="listbox"] [role="option"][aria-selected="true"], .bolt-dropdown-callout [role="option"][aria-selected="true"]'
+        );
+        const checkedCount = await checkedOpts.count().catch(() => 0);
+        for (let i = checkedCount - 1; i >= 0; i--) {
+          const opt = checkedOpts.nth(i);
+          const txt = normalizeStr((await opt.innerText().catch(() => '')) || '');
+          if (txt !== targetNorm) {
+            await opt.click().catch(() => {});
+            await page.waitForTimeout(250);
+          }
+        }
+      }
+    }
+
+    // Usar el buscador interno del dropdown si existe
+    const searchInput = page
+      .locator('.bolt-dropdown-callout input[type="text"], .bolt-callout-content input[type="text"], [role="dialog"] input')
+      .first();
+    if (await searchInput.isVisible().catch(() => false)) {
+      await searchInput.fill(targetValue);
+      await page.waitForTimeout(500);
+    }
+
+    // Seleccionar la opción exacta en el listbox
+    const options = page.locator(
+      '[role="listbox"] [role="option"], .bolt-dropdown-callout [role="option"], .bolt-callout-content [role="option"]'
+    );
+    const optCount = await options.count().catch(() => 0);
+    let selected = false;
+
+    for (let i = 0; i < optCount; i++) {
+      const opt = options.nth(i);
+      const txt = normalizeStr((await opt.innerText().catch(() => '')) || '');
+      if (txt === targetNorm) {
+        const isAlreadySelected = (await opt.getAttribute('aria-selected').catch(() => '')) === 'true';
+        if (!isAlreadySelected) {
+          await opt.click();
+        }
+        selected = true;
+        break;
+      }
+    }
+
+    if (!selected) {
+      for (let i = 0; i < optCount; i++) {
+        const opt = options.nth(i);
+        const txt = normalizeStr((await opt.innerText().catch(() => '')) || '');
+        if (txt.includes(targetNorm)) {
+          const isAlreadySelected = (await opt.getAttribute('aria-selected').catch(() => '')) === 'true';
+          if (!isAlreadySelected) {
+            await opt.click();
+          }
+          break;
+        }
+      }
+    }
+
+    await page.waitForTimeout(400);
+    await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(400);
+  }
+
+  /**
+   * Consulta escenarios ejecutados en el día por el usuario (misma lógica de daily-executions.ts),
+   * resolviendo además el Test Plan y la Configuration exacta (ej. QA, Apitesting) de cada ejecución.
    */
   private async fetchDailyExecutedScenarios(
     dateStr: string,
@@ -445,6 +690,21 @@ export class TasksEvidenceCollector {
     const dayEndBogota = new Date(`${dateStr}T23:59:59.999-05:00`);
     const minUtc = new Date(dayStartBogota.getTime() - 3 * 3600 * 1000).toISOString();
     const maxUtc = new Date(dayEndBogota.getTime() + 3 * 3600 * 1000).toISOString();
+
+    // Catálogo de configuraciones del proyecto (id -> nombre, ej. 281 -> "QA", 282 -> "Apitesting")
+    const configNameById = new Map<string, string>();
+    try {
+      const cfgData = await this.getJson<any>(
+        `${projectBaseUrl}/_apis/testplan/configurations?api-version=${API_VERSION}`
+      );
+      for (const c of cfgData?.value || []) {
+        if (c?.id && c?.name) {
+          configNameById.set(String(c.id), String(c.name).trim());
+        }
+      }
+    } catch {
+      // Continuar sin catálogo previo
+    }
 
     const runs: any[] = [];
     let continuationToken: string | undefined;
@@ -473,10 +733,14 @@ export class TasksEvidenceCollector {
     }
 
     const rawExecs: {
+      runId: number;
+      resultId: number;
       testCaseId: string;
       title: string;
       outcome: string;
       executedAt: Date;
+      planId?: string;
+      configurationName?: string;
     }[] = [];
 
     const nameTokens = normalizeStr(testerName).split(/\s+/).filter(Boolean);
@@ -509,11 +773,35 @@ export class TasksEvidenceCollector {
 
           if (!matches) continue;
 
+          const planId = String(item.testPlan?.id || run.plan?.id || '').trim() || undefined;
+          const cfgId = String(item.configuration?.id || '').trim();
+          let configurationName =
+            String(item.configuration?.name || configNameById.get(cfgId) || '').trim() || undefined;
+
+          // Si el listado de resultados no incluyó el nombre/id de configuración, consultamos el detalle del resultado
+          if (!configurationName && run.id && item.id) {
+            try {
+              const detail = await this.getJson<any>(
+                `${projectBaseUrl}/_apis/test/Runs/${run.id}/results/${item.id}?api-version=${API_VERSION}`
+              );
+              const detailCfgId = String(detail?.configuration?.id || '').trim();
+              configurationName =
+                String(detail?.configuration?.name || configNameById.get(detailCfgId) || '').trim() ||
+                undefined;
+            } catch {
+              // Ignorar si no está disponible
+            }
+          }
+
           rawExecs.push({
+            runId: Number(run.id),
+            resultId: Number(item.id || 0),
             testCaseId: String(item.testCase?.id || item.testCaseReferenceId || 'S/N').trim(),
             title: String(item.testCaseTitle || item.testCase?.name || run.name || 'Escenario').trim(),
             outcome: String(item.outcome || item.state || 'Executed').trim(),
             executedAt: dt,
+            planId,
+            configurationName,
           });
         }
       } catch {
@@ -540,6 +828,8 @@ export class TasksEvidenceCollector {
       title: e.title,
       outcome: e.outcome,
       timeCo: formatBogotaTime(e.executedAt),
+      planId: e.planId,
+      configurationName: e.configurationName,
     }));
   }
 
