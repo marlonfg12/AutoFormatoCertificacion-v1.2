@@ -67,3 +67,19 @@ Los formatos generados se organizan automáticamente en subcarpetas por Historia
    * Si la ruta está disponible, guardará directamente en esa unidad compartida.
    * Si la unidad de Google Drive no está montada o la ruta no existe, el sistema guardará automáticamente en `./output` local como respaldo seguro sin detener el flujo.
    * **Organización automática por HU:** Si ya existe una carpeta para la HU (por ejemplo `"Estabilizacion 7"` o `"406158 - ..."`), guarda el documento Word dentro de ella. Si no existe, crea automáticamente la subcarpeta para esa HU.
+
+---
+
+## 5. Monitor Independiente de Ejecuciones Diarias (`npm run daily`)
+
+Módulo independiente para consultar los Test Cases ejecutados en el día (individual o por equipo mediante `testers.json`) reutilizando `.browser-session`.
+
+Consulta la documentación completa en **[DAILY_EXECUTIONS.md](./DAILY_EXECUTIONS.md)**.
+
+```bash
+# Ejecuciones de hoy (usuario de la sesión actual)
+npm run daily
+
+# Reporte consolidado del equipo configurado en testers.json
+npm run daily -- --all
+```
