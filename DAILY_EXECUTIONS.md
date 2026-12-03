@@ -18,7 +18,7 @@ Funciona completamente **separado** del generador de formatos Word (`npm start`)
 | :--- | :--- |
 | `src/daily-executions.ts` | Entrypoint CLI (`npm run daily`). Autentica con `.browser-session`, consulta las APIs REST 7.1 de Azure DevOps, filtra por fecha en Colombia (`America/Bogota`), aplica las reglas de depuración de estados y muestra el reporte individual o de equipo en consola. |
 | `testers.json` | **Única fuente de configuración** para la meta diaria (`dailyGoal`) y la lista de integrantes del equipo para el reporte consolidado (`--all`). |
-| `.env` / `.env.example` | Opcionalmente define `ADO_PROJECT_URL` (por defecto `https://dev.azure.com/interrapidisimo/PL%20-%20Portal%20Clientes`). La meta diaria ya no se toma de `.env`, sino exclusivamente de `testers.json`. |
+| `.env` / `.env.example` | Opcionalmente define `ADO_PROJECT_URL` (ejemplo: `https://dev.azure.com/{organizacion}/{proyecto}`). La meta diaria ya no se toma de `.env`, sino exclusivamente de `testers.json`. |
 
 ---
 
@@ -45,9 +45,9 @@ Funciona completamente **separado** del generador de formatos Word (`npm start`)
 {
   "dailyGoal": 10,
   "testers": [
-    "Marlon Brandon Florez Giraldo",
-    "Mateo Ramirez Diaz",
-    "Kevin Arturo Marin Rodriguez"
+    "Nombre Completo Tester 1",
+    "Nombre Completo Tester 2",
+    "Nombre Completo Tester 3"
   ]
 }
 ```
@@ -95,11 +95,11 @@ npm run daily
 # Consultar otro tester pasando su nombre completo (sin importar tildes o mayúsculas)
 npm run daily "Nombre Completo del Tester"
 
-# Consultar una fecha específica (YYYY-MM-DD en hora Colombia)
-npm run daily 2026-12-03
+# Consultar una fecha específica (YYYY-MM-DD en hora local)
+npm run daily 2026-01-15
 
 # Combinar fecha y nombre de otro tester
-npm run daily 2026-12-03 "Nombre Completo del Tester"
+npm run daily 2026-01-15 "Nombre Completo del Tester"
 
 # Cambiar la meta diaria solo para esta consulta
 npm run daily -- --meta 14 --usuario "Nombre Completo"
@@ -113,5 +113,5 @@ Recorre cada integrante listado en `testers.json` y muestra únicamente su bloqu
 npm run daily -- --all
 
 # Reporte del equipo para una fecha específica
-npm run daily -- --all 2026-12-03
+npm run daily -- --all 2026-01-15
 ```

@@ -84,7 +84,7 @@ Codificado en **UTF-8 con BOM** para correcta visualización de tildes y `ñ` en
 npm run bugs
 
 # Pasando la URL directamente
-npm run bugs "https://dev.azure.com/interrapidisimo/PL%20-%20Portal%20Clientes/_testPlans/execute?planId=447107&suiteId=447124"
+npm run bugs "https://dev.azure.com/{organizacion}/{proyecto}/_testPlans/execute?planId=123456&suiteId=789012"
 ```
 
 ### Paso 2: Clasificar Funcionales/No Funcionales y Módulos con IA
@@ -92,6 +92,6 @@ En el chat del asistente IA, ejecuta:
 ```text
 /Analisis-bugs
 ```
-*(o indicando una HU específica, ej. `/Analisis-bugs HU 446986`)*.
+*(o indicando una HU específica, ej. `/Analisis-bugs HU 100001`)*.
 
 El agente leerá la **Sección 4 (`Base Completa de Bugs`)**, clasificará cada Bug analizando su **Título** y **Descripción**, y diligenciará automáticamente las **Secciones 2 y 3** sin alterar las Secciones 1, 4 ni 5.
