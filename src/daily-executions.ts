@@ -569,12 +569,17 @@ function filterSupersededExecutions(executions: ExecutionRecord[]): ExecutionRec
 
     if (isSupersedableOutcome(exec.outcome)) {
       const currentNorm = exec.outcome.trim().toLowerCase();
-      const hasLaterDifferentExec = sorted.slice(idx + 1).some((later) => {
+      const hasLaterSupersedor = sorted.slice(idx + 1).some((later) => {
         if (later.testCaseId !== tcId) return false;
         const laterNorm = later.outcome.trim().toLowerCase();
-        return laterNorm !== 'pending' && laterNorm !== currentNorm;
+        if (laterNorm === 'pending') return false;
+        // Para Blocked: cualquier ejecución posterior (incluso otro Blocked) reemplaza la anterior,
+        // evitando duplicados en estado Blocked y conservando solo la última ejecución.
+        if (currentNorm === 'blocked') return true;
+        // Para Paused / InProgress: se descarta si cambia posteriormente a otro estado.
+        return laterNorm !== currentNorm;
       });
-      if (hasLaterDifferentExec) {
+      if (hasLaterSupersedor) {
         return false;
       }
     }
