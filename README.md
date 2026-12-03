@@ -67,3 +67,19 @@ Los formatos generados se organizan automáticamente en subcarpetas por Historia
    * Si la ruta está disponible, guardará directamente en esa unidad compartida.
    * Si la unidad de Google Drive no está montada o la ruta no existe, el sistema guardará automáticamente en `./output` local como respaldo seguro sin detener el flujo.
    * **Organización automática por HU:** Si ya existe una carpeta para la HU (por ejemplo `"Estabilizacion 7"` o `"406158 - ..."`), guarda el documento Word dentro de ella. Si no existe, crea automáticamente la subcarpeta para esa HU.
+
+---
+
+## 5. Extractor de Bugs y Novedades (`npm run bugs`) + Análisis IA (`/Analisis-bugs`)
+
+Módulo independiente para extraer los Bugs y escenarios afectados/huérfanos de un Test Plan o Suite de HU en formatos `.md` y `.csv`, reutilizando `.browser-session`, e integrado con el comando IA `/Analisis-bugs`.
+
+Consulta la documentación completa en **[BUGS_REPORT.md](./BUGS_REPORT.md)**.
+
+```bash
+# Modo interactivo (te solicita la URL del Test Plan o Suite de HU)
+npm run bugs
+
+# Pasando la URL directamente
+npm run bugs "https://dev.azure.com/{organizacion}/{proyecto}/_testPlans/execute?planId=123456&suiteId=789012"
+```

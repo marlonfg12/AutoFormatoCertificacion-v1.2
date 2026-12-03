@@ -214,16 +214,33 @@ export class WordEngine {
     return finalPath;
   }
 
+  private static extractPlainText(xmlFragment: string): string {
+    return Array.from(xmlFragment.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g))
+      .map((m) => m[1])
+      .join('');
+  }
+
+  private static normalizeLabel(label: string): string {
+    return label
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[–—-]/g, '-')
+      .replace(/\s*:\s*/g, ':')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   private static injectGeneralInfo(docXml: string, meta: DocumentMetadata): string {
     const today = new Date().toLocaleDateString('es-CO');
     const fields: { [label: string]: string } = {
-      'Nombre del Proyecto :': meta.projectName,
-      'Identificador del Proyecto :': meta.projectId,
+      'Nombre del Proyecto:': meta.projectName,
+      'Identificador del Proyecto:': meta.projectId,
       'Sprint:': meta.sprint,
       'Responsable que solicita (Cargo y Nombre):': meta.requester,
       'Aplicación – Módulo:': meta.module,
       'Etapa de pruebas:': meta.testStage,
-      'Área que realiza la prueba :': meta.testingArea,
+      'Área que realiza la prueba:': meta.testingArea,
       'Paginación:': 'Página 1 de 2',
       'Fecha de inicio de las pruebas:': meta.startDate || today,
       'Fecha de finalización de Pruebas:': meta.endDate || today,
@@ -233,18 +250,41 @@ export class WordEngine {
       'URL y/o versión:': meta.urlOrVersion,
     };
 
-    let xml = docXml;
+    const normalizedFields = new Map<string, string>();
     for (const [label, val] of Object.entries(fields)) {
-      const idx = xml.indexOf(label);
-      if (idx !== -1) {
-        const tcEnd = xml.indexOf('</w:tc>', idx);
-        if (tcEnd !== -1) {
-          const nextTcStart = xml.indexOf('<w:tc', tcEnd);
-          const nextTcEnd = xml.indexOf('</w:tc>', nextTcStart);
-          if (nextTcStart !== -1 && nextTcEnd !== -1) {
-            const original = xml.substring(nextTcStart, nextTcEnd + 7);
-            const tcPr = original.match(/<w:tcPr>[\s\S]*?<\/w:tcPr>/)?.[0] || '';
-            const injected = `
+      normalizedFields.set(this.normalizeLabel(label), val);
+    }
+
+    // Limitar el reemplazo a la Tabla 1 (Información General del Desarrollo) para no tocar
+    // celdas con etiquetas repetidas como "Observaciones:" en las tablas de escenarios.
+    const firstTblStart = docXml.indexOf('<w:tbl');
+    const firstTblEnd = firstTblStart !== -1 ? docXml.indexOf('</w:tbl>', firstTblStart) : -1;
+    if (firstTblStart === -1 || firstTblEnd === -1) return docXml;
+
+    const table1Xml = docXml.substring(firstTblStart, firstTblEnd + 8);
+
+    // Extraer todas las celdas <w:tc> de Tabla 1 con sus posiciones
+    const cells: { start: number; end: number; xml: string; normText: string }[] = [];
+    const tcRegex = /<w:tc\b[\s\S]*?<\/w:tc>/g;
+    let match: RegExpExecArray | null;
+    while ((match = tcRegex.exec(table1Xml)) !== null) {
+      cells.push({
+        start: match.index,
+        end: match.index + match[0].length,
+        xml: match[0],
+        normText: this.normalizeLabel(this.extractPlainText(match[0])),
+      });
+    }
+
+    // Identificar reemplazos sobre la celda inmediatamente siguiente a cada etiqueta
+    const replacements: { start: number; end: number; content: string }[] = [];
+    for (let i = 0; i < cells.length - 1; i++) {
+      const val = normalizedFields.get(cells[i].normText);
+      if (val === undefined) continue;
+
+      const targetCell = cells[i + 1];
+      const tcPr = targetCell.xml.match(/<w:tcPr>[\s\S]*?<\/w:tcPr>/)?.[0] || '';
+      const injected = `
               <w:tc>
                 ${tcPr}
                 <w:p>
@@ -253,12 +293,17 @@ export class WordEngine {
                 </w:p>
               </w:tc>
             `;
-            xml = xml.substring(0, nextTcStart) + injected + xml.substring(nextTcEnd + 7);
-          }
-        }
-      }
+      replacements.push({ start: targetCell.start, end: targetCell.end, content: injected });
     }
-    return xml;
+
+    // Aplicar reemplazos de atrás hacia adelante para conservar índices
+    let updatedTable1 = table1Xml;
+    for (let i = replacements.length - 1; i >= 0; i--) {
+      const r = replacements[i];
+      updatedTable1 = updatedTable1.substring(0, r.start) + r.content + updatedTable1.substring(r.end);
+    }
+
+    return docXml.substring(0, firstTblStart) + updatedTable1 + docXml.substring(firstTblEnd + 8);
   }
 
   private static buildTableXml(p: {

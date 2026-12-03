@@ -5,6 +5,7 @@
   "main": "dist/index.js",
   "scripts": {
     "start": "tsx src/index.ts",
+    "bugs": "tsx src/bugs-report.ts",
     "build": "tsc"
   },
   "dependencies": {
