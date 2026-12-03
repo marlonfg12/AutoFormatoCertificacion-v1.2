@@ -537,23 +537,48 @@ function isPendingOutcome(outcome: string): boolean {
   return outcome.trim().toLowerCase() === 'pending';
 }
 
+function isSupersedableOutcome(outcome: string): boolean {
+  const o = outcome.trim().toLowerCase();
+  return o === 'paused' || o === 'inprogress' || o === 'blocked';
+}
+
 /**
- * Descarta ejecuciones en estado "Pending" cuando el mismo Test Case ID ya cuenta con
- * al menos una ejecución en otro estado (Paused, Failed, Passed, Blocked, etc.) para el
- * mismo usuario en ese día. Si el Test Case solo existe en "Pending", se conserva normal.
+ * Filtra ejecuciones transitorias/reemplazadas del mismo Test Case ID en el mismo día:
+ * - "Pending": se descarta si el mismo TC tiene cualquier otra ejecución en otro estado ese día.
+ * - "Paused", "InProgress" y "Blocked": se descartan si existe una ejecución posterior
+ *   del mismo TC en otro estado (conservando solo la ejecución posterior).
+ * - Si el TC solo existe en esos estados sin una ejecución posterior en otro estado, se conserva normal.
  */
-function filterSupersededPending(executions: ExecutionRecord[]): ExecutionRecord[] {
-  const testCasesWithOtherOutcome = new Set<string>();
-  for (const exec of executions) {
+function filterSupersededExecutions(executions: ExecutionRecord[]): ExecutionRecord[] {
+  const sorted = [...executions].sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
+
+  const testCasesWithNonPending = new Set<string>();
+  for (const exec of sorted) {
     if (exec.testCaseId && exec.testCaseId !== 'S/N' && !isPendingOutcome(exec.outcome)) {
-      testCasesWithOtherOutcome.add(exec.testCaseId);
+      testCasesWithNonPending.add(exec.testCaseId);
     }
   }
 
-  return executions.filter((exec) => {
-    if (isPendingOutcome(exec.outcome) && testCasesWithOtherOutcome.has(exec.testCaseId)) {
+  return sorted.filter((exec, idx) => {
+    const tcId = exec.testCaseId;
+    if (!tcId || tcId === 'S/N') return true;
+
+    if (isPendingOutcome(exec.outcome) && testCasesWithNonPending.has(tcId)) {
       return false;
     }
+
+    if (isSupersedableOutcome(exec.outcome)) {
+      const currentNorm = exec.outcome.trim().toLowerCase();
+      const hasLaterDifferentExec = sorted.slice(idx + 1).some((later) => {
+        if (later.testCaseId !== tcId) return false;
+        const laterNorm = later.outcome.trim().toLowerCase();
+        return laterNorm !== 'pending' && laterNorm !== currentNorm;
+      });
+      if (hasLaterDifferentExec) {
+        return false;
+      }
+    }
+
     return true;
   });
 }
@@ -710,7 +735,7 @@ async function main() {
           .filter((r) => matchesUser(r, null, testerQuery))
           .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
 
-        const testerExecs = filterSupersededPending(rawTesterExecs);
+        const testerExecs = filterSupersededExecutions(rawTesterExecs);
 
         totalTeamExecutions += testerExecs.length;
         const metGoal = testerExecs.length >= opts.dailyGoal;
@@ -744,7 +769,7 @@ async function main() {
       .filter((r) => matchesUser(r, currentUser, opts.userFilter))
       .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
 
-    const userExecutions = filterSupersededPending(rawUserExecutions);
+    const userExecutions = filterSupersededExecutions(rawUserExecutions);
 
     if (opts.userFilter && userExecutions.length > 0) {
       const matchedIdentities = Array.from(
