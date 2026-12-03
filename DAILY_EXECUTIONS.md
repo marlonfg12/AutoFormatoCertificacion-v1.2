@@ -32,9 +32,9 @@ Funciona completamente **separado** del generador de formatos Word (`npm start`)
    ```http
    GET https://dev.azure.com/{org}/{project}/_apis/test/runs?minLastUpdatedDate={minUtc}&maxLastUpdatedDate={maxUtc}&$top=100&api-version=7.1
    ```
-3. **Extraer los resultados (`Test Results`) de cada corrida:**
+3. **Extraer los resultados (`Test Results`) de cada corrida** *(incluyendo iteraciones para medir la duración por escenario, con respaldo en `detailsToInclude=None`)*:
    ```http
-   GET https://dev.azure.com/{org}/{project}/_apis/test/Runs/{runId}/results?detailsToInclude=None&$top=100&api-version=7.1
+   GET https://dev.azure.com/{org}/{project}/_apis/test/Runs/{runId}/results?detailsToInclude=Iterations&$top=100&api-version=7.1
    ```
 
 ---
@@ -86,7 +86,7 @@ Aplicadas **por usuario y por día** (tanto en modo individual como en modo equi
 ## 6. Modos de Salida y Comandos de Uso
 
 ### Modo Individual (detalle de escenarios + resumen)
-Muestra la tabla cronológica (`#`, `Hora CO`, `Run ID`, `TC ID`, `Estado`, `Caso de Prueba`) y el bloque resumen de progreso.
+Muestra la tabla cronológica (`#`, `Hora CO`, `Run ID`, `TC ID`, `Duración`, `Estado`, `Caso de Prueba`) y el bloque resumen de progreso (incluyendo menor, mayor y promedio de tiempo de ejecución).
 
 ```bash
 # Tus ejecuciones de hoy (usuario de la sesión actual)
@@ -106,7 +106,7 @@ npm run daily -- --meta 14 --usuario "Nombre Completo"
 ```
 
 ### Modo Equipo (`--all`, resumen ejecutivo sin tabla de escenarios)
-Recorre cada integrante listado en `testers.json` y muestra únicamente su bloque resumen (`Total ejecuciones`, `Casos únicos vs. re-ejecuciones`, `Desglose por resultado`, `Progreso` y badge de cumplimiento) + consolidado final del equipo. *(Si `testers.json` está vacío, agrupa automáticamente a todos los testers que registraron ejecuciones ese día).*
+Recorre cada integrante listado en `testers.json` y muestra únicamente su bloque resumen (`Total ejecuciones`, `Casos únicos vs. re-ejecuciones`, `Desglose por resultado`, `Menor tiempo de ejecución`, `Mayor tiempo de ejecución`, `Promedio tiempo de ejecución`, `Progreso` y badge de cumplimiento) + consolidado final del equipo. *(Si `testers.json` está vacío, agrupa automáticamente a todos los testers que registraron ejecuciones ese día).*
 
 ```bash
 # Reporte del equipo configurado en testers.json para hoy

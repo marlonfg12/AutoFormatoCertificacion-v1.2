@@ -54,6 +54,7 @@ interface ExecutionRecord {
   outcome: string;
   state: string;
   executedAt: Date;
+  durationMs?: number;
   executedByName: string;
   executedByEmail: string;
   executedById: string;
@@ -104,6 +105,141 @@ function loadTeamConfig(): TeamConfig {
   }
 
   return { testers: [] };
+}
+
+function parseValidDateMs(raw?: string): number | null {
+  if (!raw) return null;
+  const d = new Date(raw);
+  const ms = d.getTime();
+  if (!Number.isFinite(ms) || d.getUTCFullYear() <= 1970) {
+    return null;
+  }
+  return ms;
+}
+
+function resolveIterationDurationMs(item: any): number | undefined {
+  const iterations: any[] = Array.isArray(item?.iterationDetails) ? item.iterationDetails : [];
+  if (iterations.length === 0) return undefined;
+
+  let total = 0;
+  let foundAny = false;
+
+  for (const iter of iterations) {
+    // 1. Fechas reales de la iteración del escenario (en ms, exactas con lo que muestra la UI de Azure)
+    const iterStart = parseValidDateMs(iter?.startedDate);
+    const iterEnd = parseValidDateMs(iter?.completedDate);
+    if (iterStart !== null && iterEnd !== null && iterEnd >= iterStart) {
+      total += iterEnd - iterStart;
+      foundAny = true;
+      continue;
+    }
+
+    // 2. Respaldo: en Azure DevOps API 7.1, iterationDetails[].durationInMs viene en ticks de 100ns (1ms = 10,000 ticks)
+    if (typeof iter?.durationInMs === 'number' && Number.isFinite(iter.durationInMs) && iter.durationInMs >= 0) {
+      total += Math.round(iter.durationInMs / 10000);
+      foundAny = true;
+    }
+  }
+
+  return foundAny ? total : undefined;
+}
+
+function resolveExecutionDurationMs(item: any, run: any, totalResultsInRun: number): number | undefined {
+  // 1. Duración real de la iteración del escenario (evita incluir el tiempo previo del Run en corridas multi-escenario)
+  const iterDuration = resolveIterationDurationMs(item);
+  if (iterDuration !== undefined && iterDuration > 0) {
+    return iterDuration;
+  }
+
+  // 2. Duración propia del resultado del escenario (TestCaseResult.durationInMs, en ms)
+  if (typeof item?.durationInMs === 'number' && Number.isFinite(item.durationInMs) && item.durationInMs > 0) {
+    return item.durationInMs;
+  }
+
+  // 3. Fechas propias del resultado del escenario (startedDate -> completedDate)
+  const itemStart = parseValidDateMs(item?.startedDate);
+  const itemEnd = parseValidDateMs(item?.completedDate);
+  if (itemStart !== null && itemEnd !== null && itemEnd > itemStart) {
+    return itemEnd - itemStart;
+  }
+
+  // 4. Respaldo con duración del Run SOLO si el Run contiene un único escenario.
+  //    En runs con varios escenarios nunca se asigna el tiempo total del Run a cada escenario.
+  if (totalResultsInRun === 1) {
+    const runStart = parseValidDateMs(run?.startedDate);
+    const runEnd = parseValidDateMs(run?.completedDate);
+    if (runStart !== null && runEnd !== null && runEnd >= runStart) {
+      return runEnd - runStart;
+    }
+  }
+
+  // 5. Si el escenario registró explícitamente 0ms
+  if (iterDuration === 0) {
+    return 0;
+  }
+  if (itemStart !== null && itemEnd !== null && itemEnd === itemStart) {
+    return 0;
+  }
+  if (typeof item?.durationInMs === 'number' && Number.isFinite(item.durationInMs) && item.durationInMs === 0) {
+    return 0;
+  }
+
+  return undefined;
+}
+
+function formatDuration(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) {
+    return 'N/A';
+  }
+  if (ms === 0) {
+    return '0s';
+  }
+  if (ms < 1000) {
+    return '< 1s';
+  }
+
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, '0')}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+  }
+  return `${seconds}s`;
+}
+
+function computeDurationStats(executions: ExecutionRecord[]): {
+  minMs?: number;
+  maxMs?: number;
+  avgMs?: number;
+} {
+  const durations = executions
+    .map((e) => e.durationMs)
+    .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d >= 0);
+
+  if (durations.length === 0) {
+    return {};
+  }
+
+  let minMs = durations[0];
+  let maxMs = durations[0];
+  let sumMs = 0;
+
+  for (const d of durations) {
+    if (d < minMs) minMs = d;
+    if (d > maxMs) maxMs = d;
+    sumMs += d;
+  }
+
+  return {
+    minMs,
+    maxMs,
+    avgMs: sumMs / durations.length,
+  };
 }
 
 function getTodayBogotaDateStr(): string {
@@ -365,13 +501,19 @@ class DailyExecutionClient {
 
   async fetchResultsForRun(run: any): Promise<ExecutionRecord[]> {
     const runId = Number(run.id);
-    const params = new URLSearchParams({
-      detailsToInclude: 'None',
-      '$top': '100',
-      'api-version': API_VERSION,
-    });
-    const url = `${this.info.projectBaseUrl}/_apis/test/Runs/${runId}/results?${params.toString()}`;
-    const res = await this.rawGet(url, 'application/json');
+    const buildUrl = (detailsToInclude: string) => {
+      const params = new URLSearchParams({
+        detailsToInclude,
+        '$top': '100',
+        'api-version': API_VERSION,
+      });
+      return `${this.info.projectBaseUrl}/_apis/test/Runs/${runId}/results?${params.toString()}`;
+    };
+
+    let res = await this.rawGet(buildUrl('Iterations'), 'application/json');
+    if (res.status >= 400 || res.contentType.includes('text/html')) {
+      res = await this.rawGet(buildUrl('None'), 'application/json');
+    }
 
     if (res.status >= 400 || res.contentType.includes('text/html')) {
       return [];
@@ -379,6 +521,7 @@ class DailyExecutionClient {
 
     const parsed = JSON.parse(res.body.toString('utf8'));
     const results: any[] = parsed?.value || [];
+    const totalResultsInRun = results.length;
     const records: ExecutionRecord[] = [];
 
     for (const item of results) {
@@ -407,6 +550,7 @@ class DailyExecutionClient {
 
       const outcome = String(item.outcome || item.state || 'Executed').trim();
       const state = String(item.state || '').trim();
+      const durationMs = resolveExecutionDurationMs(item, run, totalResultsInRun);
 
       records.push({
         runId,
@@ -417,6 +561,7 @@ class DailyExecutionClient {
         outcome,
         state,
         executedAt,
+        durationMs,
         executedByName,
         executedByEmail,
         executedById,
@@ -626,6 +771,7 @@ function printUserSummaryBlock(executions: ExecutionRecord[], dailyGoal: number)
 
   const bar = buildProgressBar(totalExecutions, dailyGoal);
   const pct = Math.round((totalExecutions / dailyGoal) * 100);
+  const durationStats = computeDurationStats(executions);
 
   console.log(
     `  • Total ejecuciones hoy (cuentan repetidas) : \x1b[1m${totalExecutions} / ${dailyGoal}\x1b[0m`
@@ -635,6 +781,15 @@ function printUserSummaryBlock(executions: ExecutionRecord[], dailyGoal: number)
   );
   console.log(
     `  • Desglose por resultado                    : ${breakdown}`
+  );
+  console.log(
+    `  • Menor tiempo de ejecución                 : ${formatDuration(durationStats.minMs)}`
+  );
+  console.log(
+    `  • Mayor tiempo de ejecución                 : ${formatDuration(durationStats.maxMs)}`
+  );
+  console.log(
+    `  • Promedio tiempo de ejecución              : ${formatDuration(durationStats.avgMs)}`
   );
   console.log(
     `  • Progreso                                  : [${bar}] ${pct}%`
@@ -809,15 +964,16 @@ async function main() {
       const seenCountByTc = new Map<string, number>();
 
       console.log(
-        `\x1b[90m${'#'.padEnd(4)} | ${'Hora CO'.padEnd(8)} | ${'Run ID'.padEnd(8)} | ${'TC ID'.padEnd(8)} | ${'Estado'.padEnd(14)} | Caso de Prueba\x1b[0m`
+        `\x1b[90m${'#'.padEnd(4)} | ${'Hora CO'.padEnd(8)} | ${'Run ID'.padEnd(8)} | ${'TC ID'.padEnd(8)} | ${'Duración'.padEnd(11)} | ${'Estado'.padEnd(14)} | Caso de Prueba\x1b[0m`
       );
-      console.log('\x1b[90m' + '-'.repeat(95) + '\x1b[0m');
+      console.log('\x1b[90m' + '-'.repeat(109) + '\x1b[0m');
 
       userExecutions.forEach((exec, idx) => {
         const num = String(idx + 1).padStart(2, '0').padEnd(4, ' ');
         const timeStr = formatBogotaTime(exec.executedAt).padEnd(8, ' ');
         const runStr = String(exec.runId).padEnd(8, ' ');
         const tcStr = String(exec.testCaseId).padEnd(8, ' ');
+        const durationStr = formatDuration(exec.durationMs).padEnd(11, ' ');
         const outcomeBadge = formatOutcomeBadge(exec.outcome);
 
         const prevCount = seenCountByTc.get(exec.testCaseId) || 0;
@@ -832,7 +988,7 @@ async function main() {
             : exec.testCaseTitle;
 
         console.log(
-          `${num} | ${timeStr} | ${runStr} | \x1b[36m${tcStr}\x1b[0m | ${outcomeBadge} | ${titleShort}${repeatTag}`
+          `${num} | ${timeStr} | ${runStr} | \x1b[36m${tcStr}\x1b[0m | ${durationStr} | ${outcomeBadge} | ${titleShort}${repeatTag}`
         );
       });
     }
