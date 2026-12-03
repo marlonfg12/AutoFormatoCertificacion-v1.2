@@ -78,7 +78,8 @@ Valida el estado y aplica cambios únicamente si algún campo difiere, respetand
 ### 5.4. Flujo de Cierre — Desde las `16:40` (4:40 PM CO) en adelante
 
 #### Reglas de Evidencias (Bugs y Escenarios)
-1. **Bugs creados por el usuario hoy (`dateStr`):**
+1. **Bugs creados hoy o cerrados hoy a `Listo` por `Finish Date` (`dateStr`):**
+   * Incluye todo Bug creado por el usuario hoy **y también** cualquier Bug creado en días anteriores que esté en estado **`Listo`** y cuya **`Finish Date`** corresponda al día actual en hora Colombia *(únicamente por `Finish Date`, sin considerar `Changed Date`)*.
    * Se toma `ID`, `Título`, `Estado actual`, `Start Date` (fecha y hora de creación) y un **pantallazo temporal** del Bug en Azure (`1440×900` headless).
    * Si el Bug está en estado **`Listo`**, se incluye también su **`Finish Date`** (fecha y hora de solución).
    * Si no está en `Listo`, se indica explícitamente *`Aún no se soluciona`*.

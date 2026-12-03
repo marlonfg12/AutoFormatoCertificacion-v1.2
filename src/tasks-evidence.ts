@@ -19,6 +19,7 @@ export interface BugEvidenceItem {
   isListo: boolean;
   isEnPruebas: boolean;
   isCreatedToday: boolean;
+  isClosedToday: boolean;
   url: string;
   screenshotPath?: string;
 }
@@ -172,8 +173,9 @@ export class TasksEvidenceCollector {
       if (bug.isEnPruebas) {
         // Los bugs en "En Pruebas" solo generan alerta en consola
         bugsInTestingAlerts.push(bug);
-      } else if (bug.isCreatedToday || !bug.isListo) {
-        // Creados hoy (incluyendo Listo) o creados antes y aún sin solucionar (!Listo)
+      } else if (bug.isCreatedToday || bug.isClosedToday || !bug.isListo) {
+        // Creados hoy, cerrados a "Listo" hoy (Finish Date / Changed Date === hoy),
+        // o abiertos de cualquier fecha (!Listo)
         bugsForComments.push(bug);
       }
     }
@@ -349,7 +351,8 @@ export class TasksEvidenceCollector {
       : `[System.CreatedBy] CONTAINS '${escapeWiql(testerName)}'`;
 
     // Trae: (1) Bugs creados por mí desde hace 1 día (para cubrir huso horario CO de hoy)
-    //    O  (2) Bugs creados por mí en cualquier fecha cuyo estado no sea Listo/Closed/Removed
+    //    O  (2) Bugs en Listo cuya Finish Date sea de hoy (>= minWiqlDate)
+    //    O  (3) Bugs creados por mí en cualquier fecha cuyo estado no sea Listo/Closed/Removed
     const prevDate = new Date(`${dateStr}T00:00:00.000-05:00`);
     prevDate.setDate(prevDate.getDate() - 1);
     const minWiqlDate = toBogotaDateIso(prevDate.toISOString());
@@ -361,6 +364,7 @@ export class TasksEvidenceCollector {
         AND ${createdByClause}
         AND (
           [System.CreatedDate] >= '${minWiqlDate}'
+          OR [Microsoft.VSTS.Scheduling.FinishDate] >= '${minWiqlDate}'
           OR [System.State] NOT IN ('Listo', 'Done', 'Closed', 'Cerrado', 'Removed', 'Eliminado')
         )
       ORDER BY [System.CreatedDate] DESC
@@ -398,22 +402,21 @@ export class TasksEvidenceCollector {
 
       const createdRaw = String(f['System.CreatedDate'] || '');
       const startRaw = String(f['Microsoft.VSTS.Scheduling.StartDate'] || createdRaw);
-      const finishRaw = String(
-        f['Microsoft.VSTS.Scheduling.FinishDate'] ||
-          f['Microsoft.VSTS.Common.ClosedDate'] ||
-          f['System.ChangedDate'] ||
-          ''
-      );
+      const finishRaw = String(f['Microsoft.VSTS.Scheduling.FinishDate'] || '');
 
       const createdDateIso = toBogotaDateIso(createdRaw);
+      const finishDateIso = toBogotaDateIso(finishRaw);
+
       const isCreatedToday = createdDateIso === dateStr;
       const isListo =
         normState === 'listo' || normState === 'done' || normState === 'closed' || normState === 'cerrado';
+      // Para bugs en Listo de días previos, se toma en cuenta ÚNICAMENTE si su Finish Date es hoy
+      const isClosedToday = isListo && finishDateIso === dateStr;
       const isRemoved = normState === 'removed' || normState === 'eliminado';
       const isEnPruebas = normState === 'en pruebas' || normState === 'pruebas';
 
       if (isRemoved) continue;
-      if (!isCreatedToday && isListo) continue;
+      if (isListo && !isCreatedToday && !isClosedToday) continue;
 
       const createdByObj = f['System.CreatedBy'];
       const createdBy =
@@ -433,6 +436,7 @@ export class TasksEvidenceCollector {
         isListo,
         isEnPruebas,
         isCreatedToday,
+        isClosedToday,
         url: `${this.orgUrl}/${encodeURIComponent(project)}/_workitems/edit/${id}`,
       });
     }

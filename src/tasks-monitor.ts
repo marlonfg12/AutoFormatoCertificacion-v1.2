@@ -977,14 +977,18 @@ async function main() {
       // 4B. Resumen compacto en consola (sin saturar con el texto completo de cada comentario)
       const activeDayPlans = plans.filter((p) => !p.skippedReason);
       const bugsCreatedTodayCount = closeBundle.bugsForComments.filter((b) => b.isCreatedToday).length;
-      const bugsPendingPrevCount = closeBundle.bugsForComments.length - bugsCreatedTodayCount;
+      const bugsClosedTodayPrevCount = closeBundle.bugsForComments.filter(
+        (b) => !b.isCreatedToday && b.isClosedToday
+      ).length;
+      const bugsPendingPrevCount =
+        closeBundle.bugsForComments.length - bugsCreatedTodayCount - bugsClosedTodayPrevCount;
 
       console.log('\n\x1b[1m==========================================================================\x1b[0m');
       console.log('\x1b[1m RESUMEN DE CIERRE DE JORNADA\x1b[0m');
       console.log('\x1b[1m==========================================================================\x1b[0m');
       console.log(`  • Escenarios ejecutados hoy   : \x1b[1m${closeBundle.dailyScenarios.length}\x1b[0m`);
       console.log(
-        `  • Bugs incluidos              : \x1b[1m${closeBundle.bugsForComments.length}\x1b[0m (Hoy: ${bugsCreatedTodayCount} | Abiertos previos: ${bugsPendingPrevCount})`
+        `  • Bugs incluidos              : \x1b[1m${closeBundle.bugsForComments.length}\x1b[0m (Creados hoy: ${bugsCreatedTodayCount} | Cerrados hoy de días previos: ${bugsClosedTodayPrevCount} | Abiertos previos: ${bugsPendingPrevCount})`
       );
       console.log(
         `  • Progress Reports (Plan+Cfg) : \x1b[1m${closeBundle.progressReports.length}\x1b[0m`
