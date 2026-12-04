@@ -106,7 +106,7 @@ npm run daily -- --meta 14 --usuario "Nombre Completo"
 ```
 
 ### Modo Equipo (`--all`, resumen ejecutivo sin tabla de escenarios)
-Recorre cada integrante listado en `testers.json` y muestra únicamente su bloque resumen (`Total ejecuciones`, `Casos únicos vs. re-ejecuciones`, `Desglose por resultado`, `Menor tiempo de ejecución`, `Mayor tiempo de ejecución`, `Promedio tiempo de ejecución`, `Progreso` y badge de cumplimiento) + consolidado final del equipo. *(Si `testers.json` está vacío, agrupa automáticamente a todos los testers que registraron ejecuciones ese día).*
+Recorre cada integrante listado en `testers.json` y muestra únicamente su bloque resumen (`Total ejecuciones`, `Casos únicos vs. re-ejecuciones`, `Desglose por resultado`, **`Bugs reportados hoy`** a nivel de toda la organización, `Menor tiempo de ejecución`, `Mayor tiempo de ejecución`, `Promedio tiempo de ejecución`, `Progreso` y badge de cumplimiento) + consolidado final del equipo con total de ejecuciones y bugs reportados. *(Si `testers.json` está vacío, agrupa automáticamente a todos los testers que registraron ejecuciones ese día).*
 
 ```bash
 # Reporte del equipo configurado en testers.json para hoy

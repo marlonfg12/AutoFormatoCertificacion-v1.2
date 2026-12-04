@@ -70,6 +70,13 @@ interface RawResponse {
   continuationToken?: string;
 }
 
+interface BugCreatorRecord {
+  id: number;
+  createdByName: string;
+  createdByEmail: string;
+  createdById: string;
+}
+
 interface TeamConfig {
   dailyGoal?: number;
   testers: string[];
@@ -574,6 +581,148 @@ class DailyExecutionClient {
     return records;
   }
 
+  /**
+   * Consulta todos los Bugs creados en la fecha indicada (hora Colombia) a nivel de TODA la organización.
+   * Solo se invoca en modo equipo (--all).
+   */
+  async fetchOrgBugsForDay(dateStr: string): Promise<BugCreatorRecord[]> {
+    // Ventana de 1 día antes para cubrir diferencia UTC-5 en WIQL (que solo compara fechas por día)
+    const dayStartBogota = new Date(`${dateStr}T00:00:00.000-05:00`);
+    const prevDay = new Date(dayStartBogota.getTime() - 24 * 3600 * 1000);
+    const minWiqlDate = getBogotaDateStr(prevDay);
+    const nextDay = new Date(dayStartBogota.getTime() + 48 * 3600 * 1000);
+    const maxWiqlDate = getBogotaDateStr(nextDay);
+
+    const wiql = `
+      SELECT [System.Id]
+      FROM WorkItems
+      WHERE [System.WorkItemType] = 'Bug'
+        AND [System.CreatedDate] >= '${minWiqlDate}'
+        AND [System.CreatedDate] <= '${maxWiqlDate}'
+    `;
+
+    try {
+      const wiqlUrl = `${this.info.orgUrl}/_apis/wit/wiql?api-version=${API_VERSION}`;
+      const wiqlRes = await this.rawPost(wiqlUrl, { query: wiql });
+      if (wiqlRes.status >= 400 || wiqlRes.contentType.includes('text/html')) {
+        return [];
+      }
+
+      const parsedWiql = JSON.parse(wiqlRes.body.toString('utf8'));
+      const ids: number[] = (parsedWiql?.workItems || [])
+        .map((w: any) => Number(w?.id))
+        .filter((id: number) => Number.isFinite(id) && id > 0);
+
+      if (ids.length === 0) return [];
+
+      const out: BugCreatorRecord[] = [];
+      const BATCH_SIZE = 100;
+
+      for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+        const batch = ids.slice(i, i + BATCH_SIZE);
+        const params = new URLSearchParams({
+          ids: batch.join(','),
+          fields: 'System.Id,System.CreatedBy,System.CreatedDate',
+          errorPolicy: 'Omit',
+          'api-version': API_VERSION,
+        });
+        const witUrl = `${this.info.orgUrl}/_apis/wit/workitems?${params.toString()}`;
+        const witRes = await this.rawGet(witUrl, 'application/json');
+        if (witRes.status >= 400 || witRes.contentType.includes('text/html')) continue;
+
+        const witData = JSON.parse(witRes.body.toString('utf8'));
+        for (const wi of witData?.value || []) {
+          const f = wi?.fields || {};
+          const rawCreated = String(f['System.CreatedDate'] || '');
+          if (!rawCreated) continue;
+          const createdDate = new Date(rawCreated);
+          if (Number.isNaN(createdDate.getTime())) continue;
+          if (getBogotaDateStr(createdDate) !== dateStr) continue;
+
+          const createdBy = f['System.CreatedBy'] || {};
+          const createdByName =
+            typeof createdBy === 'string'
+              ? createdBy.trim()
+              : String(createdBy.displayName || '').trim();
+          const createdByEmail =
+            typeof createdBy === 'string' ? '' : String(createdBy.uniqueName || '').trim();
+          const createdById =
+            typeof createdBy === 'string' ? '' : String(createdBy.id || '').trim();
+
+          out.push({
+            id: Number(wi.id),
+            createdByName,
+            createdByEmail,
+            createdById,
+          });
+        }
+      }
+
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  private async rawPost(url: string, body: any): Promise<RawResponse> {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      'X-TFS-FedAuthRedirect': 'Suppress',
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+
+    try {
+      const res = await this.page.context().request.post(url, {
+        headers,
+        data: body,
+        failOnStatusCode: false,
+        timeout: 45000,
+      });
+      const resHeaders = res.headers();
+      const contentType = resHeaders['content-type'] || '';
+      const authProblem = [401, 403, 203].includes(res.status()) || contentType.includes('text/html');
+      if (!authProblem) {
+        return {
+          status: res.status(),
+          contentType,
+          body: await res.body(),
+          continuationToken: resHeaders['x-ms-continuationtoken'],
+        };
+      }
+    } catch {
+      // Fallback dentro de la página
+    }
+
+    const r = await this.page.evaluate(
+      async ({ url, headers, payload }) => {
+        const resp = await fetch(url, {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < buf.length; i += 0x8000) {
+          bin += String.fromCharCode.apply(null, Array.from(buf.subarray(i, i + 0x8000)));
+        }
+        return {
+          status: resp.status,
+          contentType: resp.headers.get('content-type') || '',
+          b64: btoa(bin),
+        };
+      },
+      { url, headers, payload: body }
+    );
+
+    return {
+      status: r.status,
+      contentType: r.contentType,
+      body: Buffer.from(r.b64, 'base64'),
+    };
+  }
+
   private async rawGet(url: string, accept: string): Promise<RawResponse> {
     const headers: Record<string, string> = {
       Accept: accept,
@@ -678,6 +827,13 @@ function matchesUser(
   return false;
 }
 
+function matchesBugCreator(bug: BugCreatorRecord, testerQuery: string): boolean {
+  const tokens = normalizeStr(testerQuery).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const haystack = normalizeStr(`${bug.createdByName} ${bug.createdByEmail} ${bug.createdById}`);
+  return tokens.every((token) => haystack.includes(token));
+}
+
 function isPendingOutcome(outcome: string): boolean {
   return outcome.trim().toLowerCase() === 'pending';
 }
@@ -752,7 +908,11 @@ function buildProgressBar(current: number, goal: number, width = 24): string {
   return `${color}${'█'.repeat(filled)}\x1b[90m${'░'.repeat(empty)}\x1b[0m`;
 }
 
-function printUserSummaryBlock(executions: ExecutionRecord[], dailyGoal: number): void {
+function printUserSummaryBlock(
+  executions: ExecutionRecord[],
+  dailyGoal: number,
+  bugsReportedCount?: number
+): void {
   const totalExecutions = executions.length;
   const uniqueTestCases = new Set(executions.map((e) => e.testCaseId)).size;
   const repeatedExecutions = Math.max(0, totalExecutions - uniqueTestCases);
@@ -782,6 +942,11 @@ function printUserSummaryBlock(executions: ExecutionRecord[], dailyGoal: number)
   console.log(
     `  • Desglose por resultado                    : ${breakdown}`
   );
+  if (bugsReportedCount !== undefined) {
+    console.log(
+      `  • Bugs reportados hoy                       : \x1b[1m${bugsReportedCount}\x1b[0m`
+    );
+  }
   console.log(
     `  • Menor tiempo de ejecución                 : ${formatDuration(durationStats.minMs)}`
   );
@@ -866,6 +1031,10 @@ async function main() {
     // MODO EQUIPO (--all): Reporte por cada tester de testers.json (sin tabla de escenarios)
     // =========================================================================
     if (opts.allUsers) {
+      console.log('\x1b[34m[API]\x1b[0m Consultando Bugs reportados en el día a nivel de organización...');
+      const allOrgBugsForDay = await client.fetchOrgBugsForDay(opts.dateStr);
+      console.log(`\x1b[36m[Info]\x1b[0m Bugs reportados hoy en toda la organización: ${allOrgBugsForDay.length}`);
+
       let targetTesters: string[] = teamConfig.testers;
 
       // Si testers.json está vacío, tomamos todos los testers que ejecutaron en el día
@@ -889,6 +1058,7 @@ async function main() {
 
       let metGoalCount = 0;
       let totalTeamExecutions = 0;
+      let totalTeamBugs = 0;
 
       for (const testerQuery of targetTesters) {
         const rawTesterExecs = allResultsForDay
@@ -896,8 +1066,12 @@ async function main() {
           .sort((a, b) => a.executedAt.getTime() - b.executedAt.getTime());
 
         const testerExecs = filterSupersededExecutions(rawTesterExecs);
+        const testerBugsCount = allOrgBugsForDay.filter((b) =>
+          matchesBugCreator(b, testerQuery)
+        ).length;
 
         totalTeamExecutions += testerExecs.length;
+        totalTeamBugs += testerBugsCount;
         const metGoal = testerExecs.length >= opts.dailyGoal;
         if (metGoal) metGoalCount++;
 
@@ -911,12 +1085,12 @@ async function main() {
           : `\x1b[43m\x1b[30m FALTAN ${opts.dailyGoal - testerExecs.length} \x1b[0m`;
 
         console.log(`\n\x1b[1m\x1b[36m▸ ${matchedAzureName}\x1b[0m  ${statusBadge}`);
-        printUserSummaryBlock(testerExecs, opts.dailyGoal);
+        printUserSummaryBlock(testerExecs, opts.dailyGoal, testerBugsCount);
       }
 
       console.log('\n\x1b[1m==========================================================================\x1b[0m');
       console.log(
-        `  \x1b[1mConsolidado Equipo:\x1b[0m ${metGoalCount} de ${targetTesters.length} integrantes cumplieron la meta (${totalTeamExecutions} ejecuciones totales)`
+        `  \x1b[1mConsolidado Equipo:\x1b[0m ${metGoalCount} de ${targetTesters.length} integrantes cumplieron la meta (${totalTeamExecutions} ejecuciones totales | ${totalTeamBugs} bugs reportados)`
       );
       console.log('\x1b[1m==========================================================================\x1b[0m\n');
       return;
