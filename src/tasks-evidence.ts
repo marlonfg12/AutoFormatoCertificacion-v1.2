@@ -351,7 +351,7 @@ export class TasksEvidenceCollector {
       : `[System.CreatedBy] CONTAINS '${escapeWiql(testerName)}'`;
 
     // Trae: (1) Bugs creados por mí desde hace 1 día (para cubrir huso horario CO de hoy)
-    //    O  (2) Bugs en Listo cuya Finish Date sea de hoy (>= minWiqlDate)
+    //    O  (2) Bugs cuyo cambio de estado (StateChangeDate) fue hoy (>= minWiqlDate)
     //    O  (3) Bugs creados por mí en cualquier fecha cuyo estado no sea Listo/Closed/Removed
     const prevDate = new Date(`${dateStr}T00:00:00.000-05:00`);
     prevDate.setDate(prevDate.getDate() - 1);
@@ -364,7 +364,7 @@ export class TasksEvidenceCollector {
         AND ${createdByClause}
         AND (
           [System.CreatedDate] >= '${minWiqlDate}'
-          OR [Microsoft.VSTS.Scheduling.FinishDate] >= '${minWiqlDate}'
+          OR [Microsoft.VSTS.Common.StateChangeDate] >= '${minWiqlDate}'
           OR [System.State] NOT IN ('Listo', 'Done', 'Closed', 'Cerrado', 'Removed', 'Eliminado')
         )
       ORDER BY [System.CreatedDate] DESC
@@ -402,16 +402,18 @@ export class TasksEvidenceCollector {
 
       const createdRaw = String(f['System.CreatedDate'] || '');
       const startRaw = String(f['Microsoft.VSTS.Scheduling.StartDate'] || createdRaw);
-      const finishRaw = String(f['Microsoft.VSTS.Scheduling.FinishDate'] || '');
+      const stateChangeRaw = String(f['Microsoft.VSTS.Common.StateChangeDate'] || '');
+      const finishRaw = String(f['Microsoft.VSTS.Scheduling.FinishDate'] || stateChangeRaw || '');
 
       const createdDateIso = toBogotaDateIso(createdRaw);
-      const finishDateIso = toBogotaDateIso(finishRaw);
+      const stateChangeDateIso = toBogotaDateIso(stateChangeRaw);
 
       const isCreatedToday = createdDateIso === dateStr;
       const isListo =
         normState === 'listo' || normState === 'done' || normState === 'closed' || normState === 'cerrado';
-      // Para bugs en Listo de días previos, se toma en cuenta ÚNICAMENTE si su Finish Date es hoy
-      const isClosedToday = isListo && finishDateIso === dateStr;
+      // Para bugs en Listo de días previos, se valida exactamente por StateChangeDate === hoy
+      // (fecha real en que cambió su estado a Listo, sin llamadas extra de historial y sin falsos positivos por edición de comentarios)
+      const isClosedToday = isListo && stateChangeDateIso === dateStr;
       const isRemoved = normState === 'removed' || normState === 'eliminado';
       const isEnPruebas = normState === 'en pruebas' || normState === 'pruebas';
 
